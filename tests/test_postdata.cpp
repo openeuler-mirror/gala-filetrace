@@ -1,3 +1,6 @@
+// Keep every assert() active even when the project is built with -DNDEBUG;
+// otherwise these tests would pass while checking nothing.
+#undef NDEBUG
 #include <algorithm>
 #include <cassert>
 #include <fstream>
@@ -910,6 +913,38 @@ int main()
         assert(pc.get_procinfo_by_pid_from_system(&pi, my_pid) == 0);
         assert(pi.pid == static_cast<unsigned int>(getppid()));
         assert(strlen(pi.comm) > 0);
+        // The generation carried by a real event must map to /proc starttime.
+        // /proc reports starttime in USER_HZ ticks while an event carries
+        // nanoseconds, so convert ticks -> ns here (the implementation does the
+        // inverse). Use quotient/remainder form to avoid overflow on long
+        // uptimes and round the sub-second remainder up so that nsec_to_ticks()
+        // maps the value back to self_ticks even when hz does not divide 1e9.
+        long hz = sysconf(_SC_CLK_TCK);
+        if (hz <= 0) {
+            std::cerr << "sysconf(_SC_CLK_TCK) failed" << std::endl;
+            return 1;
+        }
+        std::ifstream self_stat("/proc/self/stat");
+        std::string self_line;
+        if (!std::getline(self_stat, self_line)) {
+            std::cerr << "failed to read /proc/self/stat" << std::endl;
+            return 1;
+        }
+        auto self_fields = pc.split_stat_line(self_line);
+        if (self_fields.size() <= 21) {
+            std::cerr << "unexpected /proc/self/stat layout" << std::endl;
+            return 1;
+        }
+        unsigned long long self_ticks = std::stoull(self_fields[21]);
+        const unsigned long long hz_ull = static_cast<unsigned long long>(hz);
+        unsigned long long self_start_ns =
+            (self_ticks / hz_ull) * 1000000000ULL +
+            ((self_ticks % hz_ull) * 1000000000ULL + hz_ull - 1) / hz_ull;
+        assert(pc.get_procinfo_by_pid_from_system(&pi, my_pid, self_start_ns) == 0);
+
+        // A different start_time means the PID was recycled: /proc must not
+        // be trusted for the event's generation.
+        assert(pc.get_procinfo_by_pid_from_system(&pi, my_pid, ~0ULL) == -1);
 
         unsigned int zero_pid = 0;
         assert(pc.get_procinfo_by_pid_from_system(&pi, zero_pid) == -1);
@@ -932,6 +967,12 @@ int main()
         assert(j2.contains("ptrace"));
         assert(j2["ptrace"].size() >= 1);
         assert(j2["ptrace"][0]["pid"] == static_cast<int>(my_pid));
+
+        // A stale generation must yield no trace entries at all.
+        json j3;
+        unsigned int same_pid = static_cast<unsigned int>(getpid());
+        pc.generate_proc_trace(same_pid, j3, ~0ULL);
+        assert(!j3.contains("ptrace") || j3["ptrace"].empty());
     }
 
     // sanitize_utf8 comprehensive unit tests
