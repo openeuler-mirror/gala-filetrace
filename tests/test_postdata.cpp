@@ -286,6 +286,25 @@ int main()
         assert(pc.get_old_full_path(&rn) == "/a/b/c/oldfile");
     }
 
+    // A rename whose source is monitored must be reported even though the
+    // destination is not ("mv /etc/hosts /tmp/x").
+    {
+        PostData pc;
+        pc.conf_list = {"/etc/hosts"};
+
+        struct event mvaway{};
+        mvaway.pid = 100;
+        mvaway.flag = SYS_renameat2;
+        strncpy(mvaway.odir1, "etc", sizeof(mvaway.odir1) - 1);
+        strncpy(mvaway.oldfilename, "hosts", sizeof(mvaway.oldfilename) - 1);
+        strncpy(mvaway.filename, "/tmp/x", sizeof(mvaway.filename) - 1);
+        assert(pc.is_valid_event(mvaway) == true);
+
+        json reported = json::parse(pc.convert_to_string(mvaway));
+        assert(reported["file"].get<std::string>() == "/etc/hosts");
+        assert(reported["old_file"].get<std::string>() == "/etc/hosts");
+    }
+
     // Rejected events must not write a log entry: the logger's write is also
     // observed by the BPF program and would otherwise feed events back into
     // this path indefinitely.
