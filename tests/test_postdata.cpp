@@ -916,6 +916,29 @@ int main()
         assert(arr.size() == 2);
         assert(arr[0]["pid"] == 3);
         assert(arr[1]["pid"] == 4);
+
+        // Kernel-derived names with invalid UTF-8 used to make the cached
+        // queue impossible to serialize, breaking /monitor_file_status.
+        PostData ps;
+        struct event ue;
+        memset(&ue, 0, sizeof(ue));
+        ue.pid = 9;
+        ue.flag = SYS_write;
+        strncpy(ue.cmd, "bad\xFF" "cmd", sizeof(ue.cmd) - 1);
+        strncpy(ue.filename, "file\xFF" ".txt", sizeof(ue.filename) - 1);
+        strncpy(ue.dir1, "di\xFF" "r", sizeof(ue.dir1) - 1);
+        ps.cache_data = true;
+        ps.max_event_queue_size = 4;
+        ps.cache_event(&ue);
+        bool dumped = false;
+        std::string payload;
+        try {
+            payload = ps.get_events_from_queue(10).dump();
+            dumped = true;
+        } catch (const std::exception &) {
+        }
+        assert(dumped);
+        assert(payload.find("\xEF\xBF\xBD") != std::string::npos);
     }
 
     // WriteCallback appends curl payload to the caller's buffer
