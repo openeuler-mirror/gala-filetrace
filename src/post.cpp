@@ -247,10 +247,18 @@ int PostData::load_config(const std::string& configFile)
         log_level = config_json_obj.value("log_level", std::string("info"));
         log_file = config_json_obj.value("log_file", std::string("/var/log/filetrace.log"));
         
-        // Parse log_size (in MB, default 100 MB)
+        // Parse log_size (in MB, default 100 MB). A negative value used to be
+        // cast to size_t and become a near-SIZE_MAX byte count, so
+        // should_rotate_log() never fired and the log grew without bound.
+        // 0 remains the documented way to disable rotation; negative input is
+        // a configuration error and must fail startup like an invalid port.
         int log_size_mb = config_json_obj.value("log_size", 100);
-        log_size = (size_t)log_size_mb * 1024 * 1024;  // Convert MB to bytes
-        
+        if (log_size_mb < 0) {
+            LOG_ERROR("Invalid log_size: " + std::to_string(log_size_mb));
+            return -1;
+        }
+        log_size = static_cast<size_t>(log_size_mb) * 1024 * 1024;  // Convert MB to bytes
+
         LOG_INFO("Log level set to: " + log_level + ", log file: " + log_file + 
                  ", log size limit: " + std::to_string(log_size_mb) + " MB");
         max_dir_level = config_json_obj.value("max_dir_level", 4);

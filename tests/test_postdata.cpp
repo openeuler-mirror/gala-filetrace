@@ -726,6 +726,29 @@ int main()
         PostData pcp2;
         assert(pcp2.load_config(bad_port_zero) == -1);
 
+        // A negative log_size wrapped to a huge size_t and silently disabled
+        // log rotation, allowing unbounded disk usage. Reject it; 0 still
+        // means "rotation disabled" and must remain accepted.
+        const std::string bad_log_size = "/tmp/gala_test_loadcfg_logsize.json";
+        {
+            std::ofstream out(bad_log_size);
+            out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
+                   R"("config_list":["/etc/hosts"],"skip_processes_list":[],"log_size":-1})";
+        }
+        PostData pcp3;
+        assert(pcp3.load_config(bad_log_size) == -1);
+
+        const std::string zero_log_size = "/tmp/gala_test_loadcfg_logsize0.json";
+        {
+            std::ofstream out(zero_log_size);
+            out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
+                   R"("config_list":["/etc/hosts"],"skip_processes_list":[],"log_size":0})";
+        }
+        PostData pcp4;
+        assert(pcp4.load_config(zero_log_size) == 0);
+
+        unlink(bad_log_size.c_str());
+        unlink(zero_log_size.c_str());
         unlink(good_cfg.c_str());
         unlink(bad_json.c_str());
         unlink(empty_list.c_str());
