@@ -1085,7 +1085,7 @@ int main()
     {
         struct event bad;
         memset(&bad, 0, sizeof(bad));
-        bad.flag = SYS_openat;          // else-branch: file = e.filename
+        bad.flag = SYS_dup2;            // else-branch: file = e.filename
         bad.pid = 424242;               // no real proc trace / no ptrace reads
         bad.uid = bad.gid = 0;
         // Invalid sequences in a filename and in the command (task->comm).

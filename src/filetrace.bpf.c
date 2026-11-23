@@ -79,7 +79,7 @@ static __always_inline unsigned long long task_start_boottime(struct task_struct
 }
 
 // Generation of the current task. When this thread already is the group
-// leader - the common single-threaded case for the hot openat/write hooks -
+// leader - the common single-threaded case for the hot syscall hooks -
 // the tid/tgid pair from bpf_get_current_pid_tgid() proves it without the
 // extra group_leader dereference.
 static __always_inline unsigned long long current_start_boottime(struct task_struct *t)
@@ -223,46 +223,6 @@ static __always_inline void fill_dir_chain(struct event *e, struct dentry *dentr
 static __always_inline void fill_odir_chain(struct event *e, struct dentry *dentry)
 {
     fill_dentry_chain(e->odir1, e->odir2, e->odir3, e->odir4, dentry);
-}
-
-SEC("tracepoint/syscalls/sys_enter_openat")
-int enter_openat(const struct trace_event_raw_sys_enter *ctx)
-{
-    struct task_struct* t;
-    struct task_struct* p;
-
-    struct event *e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-    e->flag = SYS_openat;
-
-    t = (struct task_struct*)bpf_get_current_task();
-    //bpf_probe_read(&e->pid, sizeof(e->pid), &t->tgid);
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    e->pid = pid_tgid >> 32;  // 获取 tgid（用户空间 PID）
-    e->start_time = current_start_boottime(t);
-    bpf_probe_read(&e->cmd, sizeof(e->cmd), &t->comm);
-    bpf_probe_read(&p, sizeof(p), &t->real_parent);
-    bpf_probe_read(&e->ppid, sizeof(e->ppid), &p->tgid);
-    bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
-
-    u64 uid_gid = bpf_get_current_uid_gid();
-    e->uid = (u32)uid_gid;
-    e->gid = (u32)(uid_gid >> 32);
-
-    // For openat(int dfd, const char *pathname, int flags, mode_t mode)
-    // args[0]: dfd (int)
-    // args[1]: pathname (const char *)
-    // args[2]: flags (int)
-    // args[3]: mode (mode_t) - only when O_CREAT is specified in flags
-    const char *pathname_ptr = (const char *)ctx->args[1];
-    bpf_probe_read_user_str(&e->filename, sizeof(e->filename), pathname_ptr);
-    #ifdef GALA_DEBUG
-    bpf_printk("openat detected: pid=%u, ppid=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
-    return 0;
 }
 
 //for rm command

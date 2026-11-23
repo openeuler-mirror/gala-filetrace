@@ -76,7 +76,7 @@ static void test_sample_once_should_populate_rows_and_usage()
     ev.uid = 0;
     snprintf(ev.cmd, sizeof(ev.cmd), "test_tui");
     strncpy(ev.filename, "/etc/hosts", sizeof(ev.filename) - 1);
-    ev.flag = SYS_openat;
+    ev.flag = SYS_write;
     stats.on_event(ev, "/etc/hosts");
 
     TuiOptions opts;
@@ -197,7 +197,7 @@ static TraceStats *make_stats_with_procs()
         ev.uid = 0;
         snprintf(ev.cmd, sizeof(ev.cmd), "proc%u", p.pid);
         strncpy(ev.filename, "/etc/hosts", sizeof(ev.filename) - 1);
-        ev.flag = SYS_openat;
+        ev.flag = SYS_write;
         for (uint64_t i = 0; i < p.ops; i++) {
             stats->on_event(ev, "/etc/hosts");
         }
@@ -269,7 +269,7 @@ static void test_sample_once_should_relocate_selection_after_resort()
     ev.uid = 0;
     snprintf(ev.cmd, sizeof(ev.cmd), "proc%u", 100u);
     strncpy(ev.filename, "/etc/hosts", sizeof(ev.filename) - 1);
-    ev.flag = SYS_openat;
+    ev.flag = SYS_write;
     for (int i = 0; i < 10; i++) {
         stats.on_event(ev, "/etc/hosts");
     }

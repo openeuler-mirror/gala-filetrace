@@ -61,7 +61,7 @@ static void demo_feed(TraceStats &stats,
                       std::atomic<bool> &running)
 {
     const char *cmds[] = {"bash", "vim", "nginx", "python3", "rsync"};
-    int kinds[] = {SYS_write, SYS_openat, SYS_unlinkat, SYS_renameat2};
+    int kinds[] = {SYS_write, SYS_copy_file_range, SYS_unlinkat, SYS_renameat2};
     unsigned tick = 0;
     while (running) {
         for (size_t i = 0; i < paths.size(); i++) {

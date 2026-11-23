@@ -234,7 +234,7 @@ static void test_expired_gauge_removed()
 {
     PrometheusExporter exp("127.0.0.1:19102", 0);
     auto e = make_event(123, 1, "cmd", "file.txt", nullptr, nullptr,
-                        nullptr, nullptr, SYS_openat, 0, 0, 100);
+                        nullptr, nullptr, SYS_rename, 0, 0, 100);
     for (int cycle = 0; cycle < 2; ++cycle) {
         exp.set_metrics(e);
         assert(info_metric_count(exp) == 1);
@@ -331,20 +331,6 @@ static void test_set_metrics_copy_file_range()
     assert_info_metric_labels(exp, e, "/mnt/data/dst/dest.bin", "sys_enter_copy_file_range");
 
     std::cout << "  PASS: set_metrics for SYS_copy_file_range event" << std::endl;
-}
-
-// ---- Test: set_metrics for non-write event (e.g. openat) ----
-static void test_set_metrics_openat()
-{
-    PrometheusExporter exp("127.0.0.1:19099", 30);
-    // e.filename should be used directly without get_full_path alteration
-    struct event e = make_event(200, 1, "vim", "edit.conf", "etc", "", "", "",
-                                SYS_openat, 1004, 2004, 6000);
-    exp.set_metrics(e);
-    assert(info_metric_count(exp) == 1);
-    assert_info_metric_labels(exp, e, "edit.conf", "sys_enter_openat");
-
-    std::cout << "  PASS: set_metrics for SYS_openat event" << std::endl;
 }
 
 // ---- Test: cache timeout thread starts and stops cleanly ----
@@ -640,7 +626,6 @@ int main()
     test_set_metrics_write();
     test_set_metrics_unlinkat();
     test_set_metrics_copy_file_range();
-    test_set_metrics_openat();
     test_set_metrics_rename();
     test_cache_timeout_thread();
     test_destructor_stops_thread();
