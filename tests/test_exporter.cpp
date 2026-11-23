@@ -183,7 +183,12 @@ static void assert_info_metric_labels(PrometheusExporter& exp,
     assert(get_label_value(metric, "gid") == std::to_string(e.gid));
     assert(get_label_value(metric, "inode") == std::to_string(e.i_ino));
     assert(get_label_value(metric, "cmd") == std::string(e.cmd));
-    assert(!get_label_value(metric, "ts").empty());
+    // "ts" is deliberately not a label (it would make every event a new
+    // Prometheus series); the timestamp is the value of the separate
+    // filetrace_info_last_access_seconds gauge instead.
+    for (const auto& label : metric.label) {
+        assert(label.name != "ts");
+    }
 }
 
 // Whether any filetrace_info_record series carries the given stable "file" label.
@@ -423,7 +428,7 @@ static void test_set_metrics_distinct_labels_get_distinct_series()
                                     nullptr, nullptr, SYS_write, 0, 0, 9000);
     exp.set_metrics(first);
     assert(info_metric_count(exp) == 1);
-    assert(info_file_label(exp, 500) == "/etc/first.txt");
+    assert_info_metric_labels(exp, first, "/etc/first.txt", "sys_enter_write");
 
     // Same identity: reuse the existing series (no new registration).
     exp.set_metrics(first);
