@@ -980,6 +980,22 @@ int main()
         assert(pc.get_procinfo_by_pid_from_system(&pi, zero_pid) == -1);
         unsigned int huge_pid = PID_MAX_LIMIT + 1;
         assert(pc.get_procinfo_by_pid_from_system(&pi, huge_pid) == -1);
+
+        // /proc/<pid>/stat wraps comm in parentheses. The stored command must
+        // be the bare name, matching what exec_map entries carry, otherwise
+        // the same process renders differently depending on the lookup path.
+        assert(pi.comm[0] != '(');
+        std::ifstream stat_file("/proc/" + std::to_string(my_pid) + "/stat");
+        std::string stat_line_now;
+        std::string bare_comm;
+        if (std::getline(stat_file, stat_line_now)) {
+            auto now_fields = pc.split_stat_line(stat_line_now);
+            if (now_fields.size() > 1 && now_fields[1].size() >= 2) {
+                bare_comm = now_fields[1].substr(1, now_fields[1].size() - 2);
+            }
+        }
+        assert(!bare_comm.empty());
+        assert(std::string(pi.comm) == bare_comm);
     }
 
     // generate_proc_trace: invalid pid yields no entries, own pid walks up the chain

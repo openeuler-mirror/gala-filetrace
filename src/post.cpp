@@ -982,7 +982,15 @@ int PostData::get_procinfo_by_pid_from_system(struct pinfo_t *pinfo ,unsigned in
             }
         }
     }
-    strncpy(pinfo->comm, fields[1].c_str(), sizeof(pinfo->comm) - 1);
+    // fields[1] is "(comm)" as printed by /proc. The parentheses are
+    // delimiters, not part of the name: exec_map entries carry a bare comm,
+    // so leaving them in makes the same process appear with two different
+    // commands in the ptrace chain depending on which source answered.
+    std::string comm = fields[1];
+    if (comm.size() >= 2 && comm.front() == '(' && comm.back() == ')') {
+        comm = comm.substr(1, comm.size() - 2);
+    }
+    strncpy(pinfo->comm, comm.c_str(), sizeof(pinfo->comm) - 1);
     pinfo->comm[sizeof(pinfo->comm) - 1] = '\0';
     return 0;
 }
