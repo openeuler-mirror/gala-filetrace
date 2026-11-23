@@ -551,17 +551,23 @@ void PostData::cache_event(const struct event *event)
     }
     try {
         json j;
+        // These strings are copied straight from kernel memory (dentry names
+        // and task->comm). json::dump() rejects invalid UTF-8, and the
+        // /monitor_file_status handler serializes this queue outside any
+        // try/catch, so one malformed name could break the API response.
+        // Sanitize on ingestion, just as convert_to_string() does for the
+        // published payload.
         j["pid"] = event->pid;
         j["ppid"] = event->ppid;
-        j["cmd"] = std::string(event->cmd);
+        j["cmd"] = sanitize_utf8(std::string(event->cmd));
         j["flag"] = event->flag;
         j["syscall"] = std::string(nr_map[event->flag]);
-        j["filename"] = std::string(event->filename);
-        j["oldfilename"] = std::string(event->oldfilename);
-        j["dir1"] = std::string(event->dir1);
-        j["dir2"] = std::string(event->dir2);
-        j["dir3"] = std::string(event->dir3);
-        j["dir4"] = std::string(event->dir4);
+        j["filename"] = sanitize_utf8(std::string(event->filename));
+        j["oldfilename"] = sanitize_utf8(std::string(event->oldfilename));
+        j["dir1"] = sanitize_utf8(std::string(event->dir1));
+        j["dir2"] = sanitize_utf8(std::string(event->dir2));
+        j["dir3"] = sanitize_utf8(std::string(event->dir3));
+        j["dir4"] = sanitize_utf8(std::string(event->dir4));
         {
             std::lock_guard<std::mutex> lk(event_queue_mutex);
             if (event_queue.size() >= static_cast<size_t>(max_event_queue_size)) {
