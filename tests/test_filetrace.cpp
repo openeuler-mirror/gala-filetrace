@@ -178,7 +178,7 @@ static int run_filetrace_tui_stats_tests()
     }
 
     // Event under /etc/nginx attributes to deepest match /etc/nginx, not /etc
-    struct event e_nginx = make_event(402, "nginx", "nginx.conf", "nginx", SYS_openat, 0, 0, "etc");
+    struct event e_nginx = make_event(402, "nginx", "nginx.conf", "nginx", SYS_write, 0, 0, "etc");
     assert(handle_event(nullptr, &e_nginx, sizeof(struct event)) == 0);
     {
         StatsSnapshot snap = stats.snapshot();
@@ -187,7 +187,7 @@ static int run_filetrace_tui_stats_tests()
         const DeviceStat *etc_dev = find_device(snap, "/etc");
         const DeviceStat *nginx_dev = find_device(snap, "/etc/nginx");
         assert(etc_dev != nullptr && etc_dev->ops == 1);
-        assert(nginx_dev != nullptr && nginx_dev->ops == 1 && nginx_dev->opens == 1);
+        assert(nginx_dev != nullptr && nginx_dev->ops == 1 && nginx_dev->writes == 1);
         const ProcStat *proc = find_proc(snap, 402);
         assert(proc != nullptr && proc->ops == 1);
         assert(proc->per_file && proc->per_file->at("/etc/nginx") == 1);
@@ -217,8 +217,8 @@ static int run_filetrace_tui_stats_tests()
     }
 
     // Unmatched paths (unrelated path and component-boundary prefix trap) count as dropped
-    struct event e_unmatched1 = make_event(405, "cat", "other", "tmp", SYS_openat, 0, 0);
-    struct event e_unmatched2 = make_event(406, "cat", "hosts", "etcetera", SYS_openat, 0, 0);
+    struct event e_unmatched1 = make_event(405, "cat", "other", "tmp", SYS_dup2, 0, 0);
+    struct event e_unmatched2 = make_event(406, "cat", "hosts", "etcetera", SYS_dup2, 0, 0);
     assert(handle_event(nullptr, &e_unmatched1, sizeof(struct event)) == 0);
     assert(handle_event(nullptr, &e_unmatched2, sizeof(struct event)) == 0);
     {

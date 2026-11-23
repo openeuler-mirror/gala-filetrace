@@ -76,7 +76,6 @@ enum syscall_flag {
     SYS_renameat,
     SYS_renameat2,
     SYS_write,
-    SYS_openat,
     SYS_dup2,
     SYS_NR_MAX
 };
@@ -87,7 +86,6 @@ static const char *nr_map[] = {
     "sys_enter_renameat",        // SYS_renameat = 3
     "sys_enter_renameat2",       // SYS_renameat2 = 4
     "sys_enter_write",           // SYS_write = 5
-    "sys_enter_openat",          // SYS_openat = 6
-    "sys_enter_dup2"             // SYS_dup2 = 7
+    "sys_enter_dup2"             // SYS_dup2 = 6
 };
 #endif // FILETRACE_H

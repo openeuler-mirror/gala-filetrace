@@ -78,7 +78,7 @@ static void test_aggregation()
     stats.on_event(e, "/etc/hosts");
     stats.on_event(e, "/etc/hosts");
 
-    struct event e2 = make_event(100, "bash", "hosts", SYS_openat);
+    struct event e2 = make_event(100, "bash", "hosts", SYS_write);
     stats.on_event(e2, "/etc/hosts");
 
     struct event e3 = make_event(200, "vim", "hosts", SYS_unlinkat);
@@ -103,8 +103,8 @@ static void test_aggregation()
     assert(snap.devices.size() == 1);
     assert(snap.devices[0].path == "/etc/hosts");
     assert(snap.devices[0].ops == 4);
-    assert(snap.devices[0].writes == 2);
-    assert(snap.devices[0].opens == 1);
+    assert(snap.devices[0].writes == 3);
+    assert(snap.devices[0].opens == 0);
     assert(snap.devices[0].unlinks == 1);
     assert(snap.devices[0].renames == 0);
     std::cout << "test_aggregation passed" << std::endl;
@@ -280,7 +280,7 @@ static void test_cmd_refresh_on_exec()
     stats.on_event(e, "/etc/hosts");
 
     // same pid re-executes into a new name; snapshot must not go stale
-    struct event e2 = make_event(100, "python", "hosts", SYS_openat);
+    struct event e2 = make_event(100, "python", "hosts", SYS_write);
     stats.on_event(e2, "/etc/hosts");
 
     StatsSnapshot snap = stats.snapshot();

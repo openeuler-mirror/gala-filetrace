@@ -122,7 +122,6 @@ static uint64_t classify_flag(int flag)
     switch (flag) {
         case SYS_write:            return 1 << 0;
         case SYS_copy_file_range:  return 1 << 0;
-        case SYS_openat:     return 1 << 1;
         case SYS_unlinkat:   return 1 << 2;
         case SYS_rename:
         case SYS_renameat:
