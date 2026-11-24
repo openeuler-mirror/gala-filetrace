@@ -55,7 +55,6 @@ struct DeviceStat {
     std::string path;        // configured monitor path
     uint64_t ops = 0;        // total operations on this path
     uint64_t writes = 0;
-    uint64_t opens = 0;
     uint64_t unlinks = 0;
     uint64_t renames = 0;
     uint64_t others = 0;
