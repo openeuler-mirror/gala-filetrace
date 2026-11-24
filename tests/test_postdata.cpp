@@ -52,6 +52,50 @@ int main()
     // read) must yield an empty result, not throw out of the caller.
     assert(p.split_stat_line("").empty());
     assert(p.split_stat_line("no parens here").empty());
+    assert(p.split_stat_line("123 (bash S 1").empty());
+    assert(p.split_stat_line("123 bash) S 1").empty());
+
+    // Reversed parentheses: ')' precedes '(' -> must yield empty result.
+    assert(p.split_stat_line(")(").empty());
+    assert(p.split_stat_line("123 )( S 1").empty());
+    assert(p.split_stat_line("123 )bash( S 1").empty());
+
+    // Missing space separator before "(comm)" or no spaces at all -> empty.
+    assert(p.split_stat_line("123(bash) S 1").empty());
+    assert(p.split_stat_line("(bash) S 1").empty());
+    assert(p.split_stat_line("123(bash)").empty());
+    assert(p.split_stat_line("(bash)").empty());
+
+    // comm containing spaces and nested/multiple parentheses must stay intact
+    // as fields[1], with trailing fields split cleanly after the last ')'.
+    {
+        auto nested = p.split_stat_line("123 (a (b) c) S 1");
+        assert(nested.size() == 4);
+        assert(nested[0] == "123");
+        assert(nested[1] == "(a (b) c)");
+        assert(nested[2] == "S");
+        assert(nested[3] == "1");
+
+        auto spaced = p.split_stat_line("456 (my worker) R 1 456");
+        assert(spaced.size() == 5);
+        assert(spaced[0] == "456");
+        assert(spaced[1] == "(my worker)");
+        assert(spaced[2] == "R");
+        assert(spaced[3] == "1");
+        assert(spaced[4] == "456");
+
+        auto multi_parens = p.split_stat_line("789 (kworker (0:1) (events)) I 2");
+        assert(multi_parens.size() == 4);
+        assert(multi_parens[0] == "789");
+        assert(multi_parens[1] == "(kworker (0:1) (events))");
+        assert(multi_parens[2] == "I");
+        assert(multi_parens[3] == "2");
+
+        auto no_tail = p.split_stat_line("100 (a (b) c)");
+        assert(no_tail.size() == 2);
+        assert(no_tail[0] == "100");
+        assert(no_tail[1] == "(a (b) c)");
+    }
 
     // get_dir_level
     assert(p.get_dir_level("/a/b/c") == 3);
