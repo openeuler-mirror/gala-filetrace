@@ -27,9 +27,46 @@ int main()
     PostData p; // use test constructor
 
     // is_valid_ip
-    assert(p.is_valid_ip("127.0.0.1") == true);
-    assert(p.is_valid_ip("0.0.0.0") == true);
-    assert(p.is_valid_ip("256.0.0.1") == false);
+    {
+        // Valid IPv4 addresses and octet bounds
+        assert(p.is_valid_ip("127.0.0.1") == true);
+        assert(p.is_valid_ip("0.0.0.0") == true);
+        assert(p.is_valid_ip("255.255.255.255") == true);
+        assert(p.is_valid_ip("192.168.1.10") == true);
+
+        // Octet value > 255 in any position
+        assert(p.is_valid_ip("256.0.0.1") == false);
+        assert(p.is_valid_ip("1.256.0.1") == false);
+        assert(p.is_valid_ip("1.2.256.1") == false);
+        assert(p.is_valid_ip("1.2.3.256") == false);
+        assert(p.is_valid_ip("999.999.999.999") == false);
+
+        // Non-IPv4 formats: empty, non-numeric, hostname, IPv6
+        assert(p.is_valid_ip("") == false);
+        assert(p.is_valid_ip("abc") == false);
+        assert(p.is_valid_ip("localhost") == false);
+        assert(p.is_valid_ip("::1") == false);
+        assert(p.is_valid_ip("2001:db8::1") == false);
+
+        // Wrong number of octets
+        assert(p.is_valid_ip("1") == false);
+        assert(p.is_valid_ip("1.2") == false);
+        assert(p.is_valid_ip("1.2.3") == false);
+        assert(p.is_valid_ip("1.2.3.4.5") == false);
+
+        // Malformed separators, digit count, signs, whitespace, or port suffix
+        assert(p.is_valid_ip(".1.2.3") == false);
+        assert(p.is_valid_ip("1.2.3.") == false);
+        assert(p.is_valid_ip("1..2.3") == false);
+        assert(p.is_valid_ip("1.2.3..4") == false);
+        assert(p.is_valid_ip("1234.1.1.1") == false);
+        assert(p.is_valid_ip("-1.0.0.1") == false);
+        assert(p.is_valid_ip("1.2.3.-4") == false);
+        assert(p.is_valid_ip("1.2.3.4a") == false);
+        assert(p.is_valid_ip(" 1.2.3.4") == false);
+        assert(p.is_valid_ip("1.2.3.4 ") == false);
+        assert(p.is_valid_ip("127.0.0.1:8080") == false);
+    }
 
     // is_valid_filename
     assert(p.is_valid_filename("") == false);
