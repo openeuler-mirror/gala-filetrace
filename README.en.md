@@ -22,7 +22,7 @@ gala-filetrace uses eBPF to collect configuration-file changes in kernel space a
 ```text
 ┌─────────────────────── Kernel space (eBPF) ─────────────────────┐
 │  tracepoint/fentry hooks                                         │
-│   - sys_enter_openat / unlinkat / rename(at/at2) / execve        │
+│   - sys_enter_unlinkat / rename(at/at2) / execve                 │
 │   - sys_enter_copy_file_range / write (or fentry security_*)     │
 │   - sched_process_exec                                           │
 │        │ build struct event (pid/ppid/cmd/uid/gid/inode/path)    │
