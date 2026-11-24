@@ -140,6 +140,37 @@ int main()
     json reported = json::parse(p.convert_to_string(cfr));
     assert(reported["file"].get<std::string>() == "/etc/hosts");
 
+    // SYS_unlinkat and SYS_write (and SYS_copy_file_range) must filter out
+    // empty filenames and dotfiles (e.g. ".hidden") via is_valid_filename()
+    // even if the rebuilt full path would otherwise match conf_list.
+    {
+        PostData pf;
+        pf.conf_list = {"/etc", "/etc/.hidden", "/etc/hosts"};
+        pf.skip_processes.clear();
+
+        int syscalls[] = {SYS_unlinkat, SYS_write, SYS_copy_file_range};
+        for (int sc : syscalls) {
+            struct event ev{};
+            ev.pid = 100;
+            ev.flag = sc;
+            strncpy(ev.cmd, "sh", sizeof(ev.cmd) - 1);
+            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
+
+            // Empty filename -> filtered out
+            ev.filename[0] = '\0';
+            assert(pf.is_valid_event(ev) == false);
+
+            // Dotfile -> filtered out
+            strncpy(ev.filename, ".hidden", sizeof(ev.filename) - 1);
+            assert(pf.is_valid_event(ev) == false);
+
+            // Normal monitored filename -> accepted
+            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
+            assert(pf.is_valid_event(ev) == true);
+        }
+        std::cout << "  PASS: is_valid_event filters empty and dotfile names for SYS_unlinkat/SYS_write" << std::endl;
+    }
+
     // =========================================================================
     // SYS_rename, SYS_renameat, SYS_renameat2 tests:
     // 1. is_valid_event matches EITHER side of the rename through
