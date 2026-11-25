@@ -681,7 +681,12 @@ std::string PostData::convert_to_string(struct event &e)
     json_data["domain_name"] = domain_name;
     json_data["cluster_id"] = cluster_id;
     json_data["flag"] = e.flag;
-    json_data["syscall"] = nr_map[e.flag];
+    // Guard the index: an event whose flag is outside the enum (a malformed
+    // event, or a test calling convert_to_string() directly without going
+    // through is_valid_event()) must not read past nr_map[]. SYS_NR_MAX is a
+    // common sentinel and is always one past the last valid entry.
+    json_data["syscall"] = (e.flag >= 0 && e.flag < SYS_NR_MAX)
+                               ? nr_map[e.flag] : "unknown";
     // SYS_write, SYS_unlinkat, SYS_copy_file_range and the rename family are
     // matched against the rebuilt full path (see is_valid_event), so report
     // the same string that was matched - a relative unlinkat pathname would
