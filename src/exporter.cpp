@@ -146,7 +146,12 @@ std::string PrometheusExporter::get_full_path(const struct event *event)
 
 void PrometheusExporter::set_metrics(struct event& e, const std::string& reported_file)
 {
-    LOG_INFO("Setting metrics for event with filename: " + std::string(e.filename) + " and operation: " + std::string(nr_map[e.flag]));
+    // Guard the index: an event whose flag is outside the enum (e.g. a
+    // malformed event or a test exercising the else-branch with SYS_NR_MAX)
+    // must not read past nr_map[].
+    const std::string operation = (e.flag >= 0 && e.flag < SYS_NR_MAX)
+                                      ? nr_map[e.flag] : "unknown";
+    LOG_INFO("Setting metrics for event with filename: " + std::string(e.filename) + " and operation: " + operation);
     std::string filename = std::string(e.filename);
     // PostData passes the same path it publishes in the JSON "file" field
     // (the monitored side of a rename), so the metric label and the event
@@ -162,7 +167,6 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
     } else {
         filename = e.filename;
     }
-    std::string operation = std::string(nr_map[e.flag]);
     
     std::map<std::string, std::string> base_labels = {
         {"operation", operation},
