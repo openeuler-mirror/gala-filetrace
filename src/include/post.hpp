@@ -109,6 +109,8 @@ class PostData {
         void publish_worker_loop();
         std::vector<std::string> split_stat_line(const std::string &line);
         void start_http_server();
+        void stop_http_server();
+        bool is_http_server_running();
         void handle_update_config_request(const std::string &body, httplib::Response &res);
         int update_config(const json &j);
         bool is_valid_ip(const std::string& ip);
@@ -129,6 +131,9 @@ class PostData {
         int send(struct event e);
         void print_event(const struct event *event);
         filetrace_bpf *skel;
-        size_t log_size; 
+        size_t log_size;
+        std::mutex http_server_mutex;
+        httplib::Server *http_server = nullptr;
+        std::atomic<bool> http_server_stop_requested{false};
 };
 #endif
