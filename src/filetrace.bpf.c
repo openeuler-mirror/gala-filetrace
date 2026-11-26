@@ -393,6 +393,13 @@ SEC("tracepoint/syscalls/sys_enter_copy_file_range")
 int copy_file_range(const struct trace_event_raw_sys_enter *ctx)
 {
     int fd = (__s32)ctx->args[2];
+    // A negative fd would index fd_array[] out of bounds and could yield a
+    // bogus non-NULL struct file *, just like the write() path. Reject it
+    // before walking the fd table, consistent with resolve_base_dentry().
+    // No ringbuf record is reserved yet here, so a plain return suffices.
+    if (fd < 0) {
+        return 0;
+    }
     struct task_struct *t = (struct task_struct*)bpf_get_current_task();
 
     struct files_struct *f = NULL;
@@ -642,6 +649,10 @@ int BPF_PROG(trace_write, struct file *file, int mask)
     // Only regular files are interesting (skip pipes/sockets/devices)
     struct inode *inode = NULL;
     bpf_probe_read(&inode, sizeof(inode), &file->f_inode);
+    if (!inode) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
     umode_t mode = 0;
     bpf_probe_read(&mode, sizeof(mode), &inode->i_mode);
     if ((mode & S_IFMT) != S_IFREG)
@@ -653,10 +664,14 @@ int BPF_PROG(trace_write, struct file *file, int mask)
 
     //get filename from struct file
     struct path path;
-    struct dentry* dentry;
+    struct dentry *dentry = NULL;
     struct qstr pathname;
     bpf_probe_read(&path, sizeof(path), &file->f_path);
     bpf_probe_read(&dentry, sizeof(dentry), &path.dentry);
+    if (!dentry) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
     bpf_probe_read(&pathname, sizeof(pathname), &dentry->d_name);
 
     fill_parent_dirs(e, dentry);
@@ -701,6 +716,13 @@ int write(const struct trace_event_raw_sys_enter *ctx)
     bpf_probe_read(&e->uid, sizeof(e->uid), &uid);
     bpf_probe_read(&e->gid, sizeof(e->gid), &gid);
     int fd = (__s32)ctx->args[0];
+    // A negative fd would index fd_array[] out of bounds and could yield a
+    // bogus non-NULL struct file * that slips past the checks below. Reject
+    // it before walking the fd table, consistent with resolve_base_dentry().
+    if (fd < 0) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
     e->start_time = current_start_boottime(t);
 
     //get file struct from task_struct
@@ -709,12 +731,23 @@ int write(const struct trace_event_raw_sys_enter *ctx)
     struct file **fd_array = NULL;
     struct file *file = NULL;
     bpf_probe_read(&f, sizeof(f), &t->files);
-    bpf_probe_read(&fdt, sizeof(fdt), &f->fdt);
-    bpf_probe_read(&fd_array, sizeof(fd_array), &fdt->fd);
-    struct file *file_ptr = NULL;
-    bpf_probe_read(&file_ptr, sizeof(file_ptr), &fd_array[fd]);
-    file = file_ptr;
-   
+    if (f) {
+        bpf_probe_read(&fdt, sizeof(fdt), &f->fdt);
+    }
+    if (fdt) {
+        bpf_probe_read(&fd_array, sizeof(fd_array), &fdt->fd);
+    }
+    if (fd_array) {
+        bpf_probe_read(&file, sizeof(file), &fd_array[fd]);
+    }
+    // A NULL file (invalid fd, raced close, or a failed probe read along the
+    // chain) cannot yield an inode or a dentry: discard the reserved event
+    // instead of cascading failed reads through file->f_inode etc.
+    if (!file) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
+
     //fill pid cmd ppid pcmd
     //bpf_probe_read(&e->pid, sizeof(e->pid), &t->tgid);
     unsigned long pid_tgid = bpf_get_current_pid_tgid();
@@ -727,6 +760,10 @@ int write(const struct trace_event_raw_sys_enter *ctx)
     //get file ino from struct file
     struct inode *inode = NULL;
     bpf_probe_read(&inode, sizeof(inode), &file->f_inode);
+    if (!inode) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
     bpf_probe_read(&e->i_ino, sizeof(inode->i_ino), &inode->i_ino);
 
     umode_t mode = 0;
@@ -740,10 +777,14 @@ int write(const struct trace_event_raw_sys_enter *ctx)
 
     //get filename from struct file
     struct path path;
-    struct dentry* dentry;
+    struct dentry *dentry = NULL;
     struct qstr pathname;
     bpf_probe_read(&path, sizeof(path), &file->f_path);
     bpf_probe_read(&dentry, sizeof(dentry), &path.dentry);
+    if (!dentry) {
+        bpf_ringbuf_discard(e, 0);
+        return 0;
+    }
     bpf_probe_read(&pathname, sizeof(pathname), &dentry->d_name);
 
     fill_parent_dirs(e, dentry);
