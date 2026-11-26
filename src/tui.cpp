@@ -40,7 +40,6 @@ static const Column kDevColumns[] = {
     {"PATH",    0},
     {"OPS",     8},
     {"WRITE",   8},
-    {"OPEN",    8},
     {"UNLINK",  8},
     {"RENAME",  8},
     {"OTHER",   8},
@@ -560,12 +559,11 @@ void TuiApp::render_devices()
         }
         mvprintw(y, x, "%-*s", path_w, trim_to_width(d.path, path_w).c_str());
         x += path_w;
-        std::string vals[5] = {
+        std::string vals[4] = {
             fmt_uint64(d.ops), fmt_uint64(d.writes),
-            fmt_uint64(d.opens), fmt_uint64(d.unlinks),
-            fmt_uint64(d.renames),
+            fmt_uint64(d.unlinks), fmt_uint64(d.renames),
         };
-        for (int i = 0; i < 5; i++) {
+        for (int i = 0; i < 4; i++) {
             mvprintw(y, x, "%8s", vals[i].c_str());
             x += 8;
         }

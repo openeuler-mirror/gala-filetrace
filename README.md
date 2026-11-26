@@ -148,7 +148,7 @@ filetrace -t -c /path/to/gala-filetrace.json -r 500
 filetrace-tui -d
 ```
 
-界面分为三部分：顶部状态栏（事件总数、进程数、刷新时间）、上方"Monitored Files"面板（每个监控文件的操作分类计数：OPS/WRITE/OPEN/UNLINK/RENAME/OTHER）、下方进程表（PID/PPID/USER/%CPU/%MEM/OPS/COMMAND）。
+界面分为三部分：顶部状态栏（事件总数、进程数、刷新时间）、上方"Monitored Files"面板（每个监控文件的操作分类计数：OPS/WRITE/UNLINK/RENAME/OTHER）、下方进程表（PID/PPID/USER/%CPU/%MEM/OPS/COMMAND）。
 
 按键说明：
 

@@ -391,7 +391,6 @@ void TraceStats::on_event(const struct event &e, const std::string &path)
     d.last_seq = ++seq_;
     d.ops++;
     if (kind & (1 << 0)) d.writes++;
-    else if (kind & (1 << 1)) d.opens++;
     else if (kind & (1 << 2)) d.unlinks++;
     else if (kind & (1 << 3)) d.renames++;
     else d.others++;

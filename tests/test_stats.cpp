@@ -104,7 +104,6 @@ static void test_aggregation()
     assert(snap.devices[0].path == "/etc/hosts");
     assert(snap.devices[0].ops == 4);
     assert(snap.devices[0].writes == 3);
-    assert(snap.devices[0].opens == 0);
     assert(snap.devices[0].unlinks == 1);
     assert(snap.devices[0].renames == 0);
     std::cout << "test_aggregation passed" << std::endl;
