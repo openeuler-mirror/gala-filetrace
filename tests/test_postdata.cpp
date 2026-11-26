@@ -8,6 +8,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <nlohmann/json.hpp>
 #include "post.hpp"
@@ -599,6 +601,231 @@ int main()
         assert(response.status == 400);
 
         unlink(cfg_path.c_str());
+    }
+
+    // update_config: temporary file open failures (missing/unwritable/invalid parent,
+    // or directory at .tmp path) must return -1 (and HTTP 500 via the request handler).
+    {
+        const std::string pid_suffix = std::to_string(getpid());
+
+        // Subcase A: target directory does not exist (ENOENT)
+        {
+            const std::string missing_dir = "/tmp/gala_test_update_cfg_missing_" + pid_suffix;
+            const std::string missing_cfg = missing_dir + "/config.json";
+            const std::string missing_tmp = missing_cfg + ".tmp";
+            unlink(missing_tmp.c_str());
+            unlink(missing_cfg.c_str());
+            rmdir(missing_dir.c_str());
+
+            struct stat st{};
+            assert(stat(missing_dir.c_str(), &st) != 0);
+
+            PostData p_missing;
+            p_missing.config_json = missing_cfg;
+            p_missing.config_json_obj = {
+                {"host_id", "1"},
+                {"config_list", json::array({"/etc/hosts"})}
+            };
+            p_missing.conf_list = {"/etc/hosts"};
+
+            json req_add;
+            req_add["conf"] = "/etc/profile";
+            req_add["action"] = "add";
+            assert(p_missing.update_config(req_add) == -1);
+
+            json req_remove;
+            req_remove["conf"] = "/etc/hosts";
+            req_remove["action"] = "remove";
+            assert(p_missing.update_config(req_remove) == -1);
+
+            assert(stat(missing_tmp.c_str(), &st) != 0);
+            assert(stat(missing_cfg.c_str(), &st) != 0);
+
+            httplib::Response resp;
+            p_missing.handle_update_config_request(
+                R"({"conf":"/etc/bashrc","action":"add"})", resp);
+            assert(resp.status == 500);
+        }
+
+        // Subcase B: target directory is read-only / unwritable (EACCES)
+        {
+            const std::string ro_dir = "/tmp/gala_test_update_cfg_ro_" + pid_suffix;
+            const std::string ro_cfg = ro_dir + "/config.json";
+            const std::string ro_tmp = ro_cfg + ".tmp";
+            chmod(ro_dir.c_str(), 0755);
+            unlink(ro_tmp.c_str());
+            unlink(ro_cfg.c_str());
+            rmdir(ro_dir.c_str());
+
+            assert(mkdir(ro_dir.c_str(), 0755) == 0);
+            {
+                std::ofstream out(ro_cfg);
+                out << R"({"host_id":"1","config_list":["/etc/hosts"]})" << "\n";
+                assert(out.good());
+            }
+            assert(chmod(ro_dir.c_str(), 0555) == 0);
+
+            PostData p_ro;
+            p_ro.config_json = ro_cfg;
+            p_ro.config_json_obj = {
+                {"host_id", "1"},
+                {"config_list", json::array({"/etc/hosts"})}
+            };
+            p_ro.conf_list = {"/etc/hosts"};
+
+            json req_add;
+            req_add["conf"] = "/etc/profile";
+            req_add["action"] = "add";
+
+            if (geteuid() != 0) {
+                assert(p_ro.update_config(req_add) == -1);
+                httplib::Response resp;
+                p_ro.handle_update_config_request(
+                    R"({"conf":"/etc/bashrc","action":"add"})", resp);
+                assert(resp.status == 500);
+            } else {
+                // Root bypasses DAC mode bits via CAP_DAC_OVERRIDE, so drop
+                // privileges in a child process to exercise EACCES on 0555 dir.
+                constexpr int kExitDropPrivFailed = 2;
+                constexpr int kExitStillRoot = 3;
+                constexpr int kExitUpdateConfigFailed = 4;
+                constexpr int kExitHttpStatusFailed = 5;
+
+                std::cout.flush();
+                std::cerr.flush();
+                pid_t child = fork();
+                assert(child >= 0);
+                if (child == 0) {
+                    struct passwd *pw = getpwnam("nobody");
+                    uid_t target_uid = pw ? pw->pw_uid : static_cast<uid_t>(65534);
+                    gid_t target_gid = pw ? pw->pw_gid : static_cast<gid_t>(65534);
+                    if (setgid(target_gid) != 0 || setuid(target_uid) != 0) {
+                        _exit(kExitDropPrivFailed);
+                    }
+                    if (geteuid() == 0) {
+                        _exit(kExitStillRoot);
+                    }
+                    if (p_ro.update_config(req_add) != -1) {
+                        _exit(kExitUpdateConfigFailed);
+                    }
+                    httplib::Response resp;
+                    p_ro.handle_update_config_request(
+                        R"({"conf":"/etc/bashrc","action":"add"})", resp);
+                    if (resp.status != 500) {
+                        _exit(kExitHttpStatusFailed);
+                    }
+                    _exit(0);
+                }
+                int status = 0;
+                assert(waitpid(child, &status, 0) == child);
+                if (!WIFEXITED(status)) {
+                    if (WIFSIGNALED(status)) {
+                        std::cerr << "FAIL: read-only dir child terminated by signal "
+                                  << WTERMSIG(status) << std::endl;
+                    } else {
+                        std::cerr << "FAIL: read-only dir child did not exit normally (status="
+                                  << status << ")" << std::endl;
+                    }
+                    assert(WIFEXITED(status));
+                }
+                const int exit_code = WEXITSTATUS(status);
+                if (exit_code == kExitDropPrivFailed || exit_code == kExitStillRoot) {
+                    std::cout << "  SKIP: update_config read-only dir check "
+                              << "(cannot drop root privileges in this environment, child exit code="
+                              << exit_code << ")" << std::endl;
+                } else if (exit_code != 0) {
+                    const char *reason =
+                        (exit_code == kExitUpdateConfigFailed)
+                            ? "update_config() did not return -1"
+                        : (exit_code == kExitHttpStatusFailed)
+                            ? "handle_update_config_request() did not return HTTP 500"
+                            : "unexpected child exit code";
+                    std::cerr << "FAIL: read-only dir child failed: " << reason
+                              << " (child exit code=" << exit_code << ")" << std::endl;
+                    assert(exit_code == 0);
+                }
+            }
+
+            struct stat st{};
+            assert(stat(ro_tmp.c_str(), &st) != 0);
+            {
+                std::ifstream in(ro_cfg);
+                json saved;
+                in >> saved;
+                assert(saved.value("host_id", std::string()) == "1");
+                assert(saved["config_list"].size() == 1);
+                assert(saved["config_list"][0] == "/etc/hosts");
+            }
+
+            assert(chmod(ro_dir.c_str(), 0755) == 0);
+            unlink(ro_tmp.c_str());
+            unlink(ro_cfg.c_str());
+            rmdir(ro_dir.c_str());
+        }
+
+        // Subcase C: parent is a regular file (ENOTDIR) and .tmp path is a directory (EISDIR)
+        {
+            const std::string parent_file = "/tmp/gala_test_update_cfg_notdir_" + pid_suffix;
+            unlink(parent_file.c_str());
+            {
+                std::ofstream out(parent_file);
+                out << "not a directory\n";
+                assert(out.good());
+            }
+
+            PostData p_notdir;
+            p_notdir.config_json = parent_file + "/config.json";
+            p_notdir.config_json_obj = {
+                {"host_id", "1"},
+                {"config_list", json::array({"/etc/hosts"})}
+            };
+            p_notdir.conf_list = {"/etc/hosts"};
+
+            json req_add;
+            req_add["conf"] = "/etc/profile";
+            req_add["action"] = "add";
+            assert(p_notdir.update_config(req_add) == -1);
+            unlink(parent_file.c_str());
+
+            const std::string base_dir = "/tmp/gala_test_update_cfg_tmpdir_" + pid_suffix;
+            const std::string cfg_file = base_dir + "/config.json";
+            const std::string tmp_dir = cfg_file + ".tmp";
+            rmdir(tmp_dir.c_str());
+            unlink(cfg_file.c_str());
+            rmdir(base_dir.c_str());
+
+            assert(mkdir(base_dir.c_str(), 0755) == 0);
+            {
+                std::ofstream out(cfg_file);
+                out << R"({"host_id":"1","config_list":["/etc/hosts"]})" << "\n";
+                assert(out.good());
+            }
+            assert(mkdir(tmp_dir.c_str(), 0755) == 0);
+
+            PostData p_tmpdir;
+            p_tmpdir.config_json = cfg_file;
+            p_tmpdir.config_json_obj = {
+                {"host_id", "1"},
+                {"config_list", json::array({"/etc/hosts"})}
+            };
+            p_tmpdir.conf_list = {"/etc/hosts"};
+            assert(p_tmpdir.update_config(req_add) == -1);
+
+            {
+                std::ifstream in(cfg_file);
+                json saved;
+                in >> saved;
+                assert(saved.value("host_id", std::string()) == "1");
+                assert(saved["config_list"].size() == 1);
+                assert(saved["config_list"][0] == "/etc/hosts");
+            }
+
+            rmdir(tmp_dir.c_str());
+            unlink(cfg_file.c_str());
+            rmdir(base_dir.c_str());
+        }
+
+        std::cout << "  PASS: update_config temp file open failure paths" << std::endl;
     }
 
     // load_config: full validation matrix
