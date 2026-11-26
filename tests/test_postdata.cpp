@@ -422,6 +422,25 @@ int main()
         assert(reported["old_file"].get<std::string>() == "/etc/hosts");
     }
 
+    // A rename onto a monitored path must be reported, with the source kept
+    // under old_file ("mv /tmp/y /etc/hosts").
+    {
+        PostData pc;
+        pc.conf_list = {"/etc/hosts"};
+
+        struct event mvonto{};
+        mvonto.pid = 100;
+        mvonto.flag = SYS_renameat2;
+        strncpy(mvonto.dir1, "etc", sizeof(mvonto.dir1) - 1);
+        strncpy(mvonto.filename, "hosts", sizeof(mvonto.filename) - 1);
+        strncpy(mvonto.oldfilename, "/tmp/y", sizeof(mvonto.oldfilename) - 1);
+        assert(pc.is_valid_event(mvonto) == true);
+
+        json reported = json::parse(pc.convert_to_string(mvonto));
+        assert(reported["file"].get<std::string>() == "/etc/hosts");
+        assert(reported["old_file"].get<std::string>() == "/tmp/y");
+    }
+
     // Rejected events must not write a log entry: the logger's write is also
     // observed by the BPF program and would otherwise feed events back into
     // this path indefinitely.
