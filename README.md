@@ -22,7 +22,7 @@ gala-filetrace 基于 eBPF 实现对配置文件变更的内核态采集与用�
 ```text
 ┌───────────────────────── 内核态 (eBPF) ─────────────────────────┐
 │  tracepoint/fentry 钩子                                          │
-│   - sys_enter_openat / unlinkat / rename(at/at2) / execve        │
+│   - sys_enter_unlinkat / rename(at/at2) / execve                 │
 │   - sys_enter_copy_file_range / write (或 fentry security_*)     │
 │   - sched_process_exec                                           │
 │        │ 组装 struct event（pid/ppid/cmd/uid/gid/inode/路径链）  │
