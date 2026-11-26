@@ -76,9 +76,37 @@ int main()
     assert(p.is_valid_filename("file.txt") == true);
 
     // match_process_name
-    p.skip_processes = {"bash", "verylongprocessname12345"};
-    assert(p.match_process_name(p.skip_processes, "/usr/bin/bash") == true);
-    assert(p.match_process_name(p.skip_processes, "/usr/bin/other") == false);
+    {
+        p.skip_processes = {"bash", "verylongprocessname12345"};
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/bash") == true);
+        assert(p.match_process_name(p.skip_processes, "bash") == true);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/other") == false);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/ba") == false);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/bash2") == false);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/") == false);
+
+        // Empty skip list or empty cmd must never match
+        assert(p.match_process_name({}, "/usr/bin/bash") == false);
+        assert(p.match_process_name(p.skip_processes, "") == false);
+        assert(p.match_process_name({}, "") == false);
+
+        // Names longer than 15 chars (kernel TASK_COMM_LEN - 1) compare by
+        // their 15-char prefix ("verylongprocess")
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/verylongprocessname12345") == true);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/verylongprocess_different_suffix") == true);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/verylongprocess") == true);
+        assert(p.match_process_name(p.skip_processes, "verylongprocess") == true);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/verylongproces") == false);
+        assert(p.match_process_name(p.skip_processes, "/usr/bin/verylongprocesX12345") == false);
+
+        // Boundary at 15 chars: both <= 15 requires exact match; cmd > 15
+        // triggers 15-char prefix comparison against a 15-char skip entry
+        std::vector<std::string> boundary_skip = {"exactly15chars1", "bash"};
+        assert(p.match_process_name(boundary_skip, "/opt/bin/exactly15chars1") == true);
+        assert(p.match_process_name(boundary_skip, "/opt/bin/exactly15chars2") == false);
+        assert(p.match_process_name(boundary_skip, "/opt/bin/exactly15chars1_extra") == true);
+        assert(p.match_process_name(boundary_skip, "/opt/bin/bash_with_long_suffix") == false);
+    }
 
     // split_stat_line
     std::string stat_line = "123 (bash) 456 789 0 0";
