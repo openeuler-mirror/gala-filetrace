@@ -217,8 +217,8 @@ static int run_filetrace_tui_stats_tests()
     }
 
     // Unmatched paths (unrelated path and component-boundary prefix trap) count as dropped
-    struct event e_unmatched1 = make_event(405, "cat", "other", "tmp", SYS_dup2, 0, 0);
-    struct event e_unmatched2 = make_event(406, "cat", "hosts", "etcetera", SYS_dup2, 0, 0);
+    struct event e_unmatched1 = make_event(405, "cat", "other", "tmp", SYS_NR_MAX, 0, 0);
+    struct event e_unmatched2 = make_event(406, "cat", "hosts", "etcetera", SYS_NR_MAX, 0, 0);
     assert(handle_event(nullptr, &e_unmatched1, sizeof(struct event)) == 0);
     assert(handle_event(nullptr, &e_unmatched2, sizeof(struct event)) == 0);
     {

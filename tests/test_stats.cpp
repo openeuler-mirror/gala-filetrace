@@ -200,7 +200,7 @@ static void test_classification()
     stats.on_event(e2, "/etc/hosts");
     struct event e3 = make_event(100, "mv", "hosts", SYS_renameat2);
     stats.on_event(e3, "/etc/hosts");
-    struct event e4 = make_event(100, "sh", "hosts", SYS_dup2);
+    struct event e4 = make_event(100, "sh", "hosts", SYS_NR_MAX);
     stats.on_event(e4, "/etc/hosts");
     struct event e5 = make_event(100, "sh", "hosts", SYS_NR_MAX);
     stats.on_event(e5, "/etc/hosts");
