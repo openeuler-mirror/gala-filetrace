@@ -1,213 +1,268 @@
-# 1. gala-filetrace
+# gala-filetrace
 
 English | [简体中文](./README.md)
 
-gala-filetrace is a functional component in A-OPS, mainly used for real-time monitoring of configuration files in the openEuler systems, and can also push monitoring information to gala-ragdoll.
+`gala-filetrace` is an A-OPS component that monitors openEuler configuration files in real time with eBPF. It captures file modification events in kernel space and exports metrics to Prometheus, pushes events to `gala-ragdoll`, or displays live activity in a terminal UI.
 
-## Features
+`gala-filetrace` provides the following capabilities:
 
-* Monitors the following commands and system calls:
-  * Commands: vim/vi, sed, echo, cp, mv
-  * System calls: write
-* Integrates with Prometheus
-* Provides an API to configure the monitored files
-* Web UI (to be developed)
+- Monitors file modification events at syscall or kernel function entry. Common commands such as `vim`, `vi`, `sed`, `echo`, `cp`, `mv`, and `rm` trigger `unlinkat`, `rename` (x86 only), `renameat`, `renameat2`, `write`, and `copy_file_range`. On Linux 6.6 and later, `filetrace` switches to `fentry/security_file_permission` and `fentry/vfs_copy_file_range`.
+- Exposes Prometheus metrics at `/metrics`.
+- Pushes change events asynchronously to `gala-ragdoll` through a bounded queue, and provides an HTTP API to update monitored paths and query cached events.
+- Includes a `top`-style terminal UI (`filetrace -t`) and a standalone demo binary (`filetrace-tui -d`).
 
----
+## Architecture overview
 
-# 2. Implementation Architecture
+![gala-filetrace architecture diagram](img/architecture.svg)
 
-gala-filetrace uses eBPF to collect configuration-file changes in kernel space and process them in user space. The overall data flow is:
-
-```text
-┌─────────────────────── Kernel space (eBPF) ─────────────────────┐
-│  tracepoint/fentry hooks                                         │
-│   - sys_enter_unlinkat / rename(at/at2) / execve                 │
-│   - sys_enter_copy_file_range / write (or fentry security_*)     │
-│   - sched_process_exec                                           │
-│        │ build struct event (pid/ppid/cmd/uid/gid/inode/path)    │
-│        ├──► exec_map (HASH): process lineage for ptrace backtrace│
-│        └──► events  (RINGBUF, 16MB): deliver file events         │
-└───────────────────────────────┬─────────────────────────────────┘
-                                │ ring_buffer__poll
-┌───────────────────────────────▼───── User space ────────────────┐
-│  handle_event → PostData::process_event                          │
-│        │ is_valid_event filtering (path in config_list, skip)    │
-│        ├──► PrometheusExporter: file_access_total / gauge        │
-│        ├──► curl HTTP POST → gala-ragdoll (when publish=true)    │
-│        └──► cache_event: cache into memory queue for API         │
-│                                                                  │
-│  cpp-httplib HTTP Server (server:port) serves config/query API   │
-└──────────────────────────────────────────────────────────────────┘
-```
-
-Core modules:
+The table below lists the core source files and their responsibilities:
 
 | Module | File | Responsibility |
 | :--- | :--- | :--- |
-| eBPF program | `src/filetrace.bpf.c` | Attach syscall/VFS hooks, collect events into the ring buffer |
-| Main program | `src/filetrace.cpp` | Load/attach skeleton, poll the ring buffer and dispatch events |
-| Event handling | `src/post.cpp` | Filtering, config loading, push to ragdoll, process lineage, HTTP API |
-| Metrics export | `src/exporter.cpp` | Integrate with Prometheus, expose counter/gauge metrics |
-| Logging | `src/logger.cpp` | Layered logging and file rotation |
+| eBPF program | `src/filetrace.bpf.c` | Attaches tracepoint and fentry hooks, records parent process metadata, and writes file events to the ring buffer |
+| Main entry point | `src/filetrace.cpp` | Parses CLI flags, selects hooks for the running kernel version, polls the ring buffer, and dispatches events to daemon mode or TUI mode |
+| Event processing and API | `src/post.cpp` | Loads configuration, filters events, reconstructs the process tree, pushes events asynchronously to `gala-ragdoll`, and serves the HTTP API |
+| Metrics exporter | `src/exporter.cpp` | Exposes the Prometheus `/metrics` endpoint and maintains counters and expiring gauges |
+| Logger | `src/logger.cpp` | Writes leveled logs and rotates log files by size |
+| TUI statistics | `src/stats.cpp` | Aggregates operation counts by path and process, applies LRU eviction, and publishes snapshots |
+| Terminal UI | `src/tui.cpp` | Renders the monitored files panel, process table, help view, and detail view with `ncurses` |
+| Standalone TUI entry | `src/tui_main.cpp` | Runs `filetrace-tui` with synthetic demo events |
 
-# 3. Compilation and Running
+## Requirements and dependencies
 
-Currently supported openEuler versions:
-| System Version      | Architecture         |  Compatibility          | Description         |
-| :---         |    :----:   |          ---: |  ---: |
-| openEuler 2203_SP3   | aarch64       |  OK   |None  |
-| openEuler 2203_SP3   | x86           |  OK   |None  |
-| openEuler 2403_SP1   | aarch64       |  OK   |None  |
-| openEuler 2403_SP1   | x86           |  OK   |None  |
-| openEuler 2403_SP4   | aarch64       |  OK   |None  |
-| openEuler 2403_SP4   | x86           |  OK   |None  |
-| openEuler 2503       | aarch64       |  OK   |None  |
-| openEuler 2503       | x86           |  OK   |None  |
+The following openEuler releases and architectures are verified:
 
-## 3.1 Dependency Installation
+| OS release | Architecture | Status |
+| :--- | :--- | :--- |
+| openEuler 22.03 LTS SP3 | aarch64, x86_64 | Supported |
+| openEuler 24.03 LTS SP1 | aarch64, x86_64 | Supported |
+| openEuler 24.03 LTS SP4 | aarch64, x86_64 | Supported |
+| openEuler 25.03 | aarch64, x86_64 | Supported |
 
-### 3.1.1 Install from Repository
+### Repository packages
 
-| System Version      | Dependency Installation         |
-| :---         |    :----:   |
-| openEuler 2203_SP3   | # yum install bpftrace libcurl-devel libbpf-devel cpp-httplib-devel zlib-devel nlohmann-json-devel bpftool clang llvm   |
-
----
-<font color="red">Note: If cpp-httplib version is below 0.22.0, replace cpp-httplib-devel with cpp-httplib; libbpf must be version 0.8 or above.</font>
-
----
-
-### 3.1.2 Install from Source (when not available in repository)
-
-* Source installation
+Install all repository dependencies with the `Makefile` target:
 
 ```bash
-# git clone https://atomgit.com/gh_mirrors/pr/prometheus-cpp.git
-# cd prometheus-cpp
-# git submodule init && git submodule update
-# mkdir build && cd build
-# cmake .. -DBUILD_SHARED_LIBS=ON -DENABLE_PULL=ON -DENABLE_PUSH=OFF
-# make -j && sudo make install
+make deps
 ```
 
----
-<font color="red">Note: Source-installed prometheus-cpp libraries are installed to /usr/local/include/ by default.</font>
-
----
-
-* RPM package installation
+To install the packages manually, run:
 
 ```bash
-# cmake -B_build -DCPACK_GENERATOR=RPM -DBUILD_SHARED_LIBS=ON
-# cmake --build _build --target package --parallel $(nproc)
-# Result: /root/prometheus-cpp/_build/prometheus-cpp-<version>-<release>.<arch>.rpm
+yum install -y clang llvm bpftool libcurl-devel libbpf-devel cpp-httplib-devel zlib-devel nlohmann-json-devel ncurses-devel
 ```
 
-## 3.2 Compilation
+> **Note:**
+> - If `cpp-httplib` is older than `0.22.0`, replace `cpp-httplib-devel` with `cpp-httplib` when you install packages manually. `libbpf` must be version `0.8` or later.
+> - Building requires a readable `/sys/kernel/btf/vmlinux` on the build host so `bpftool` can generate `vmlinux.h`. Install `cmake` and `rpm-build` if you compile `prometheus-cpp` or build RPM packages.
 
-### 3.2.1 Source Compilation
+### Install `prometheus-cpp`
+
+`prometheus-cpp` is not in the default repositories. Clone the repository and initialize its submodules first:
 
 ```bash
-# Install dependencies before building
-# make deps
-# make
-# Debug mode: make DEBUG=1 defines GALA_DEBUG macro, BPF side outputs debug via bpf_printk
-# View in real-time: cat /sys/kernel/debug/tracing/trace_pipe
-# make DEBUG=1
+git clone https://atomgit.com/gh_mirrors/pr/prometheus-cpp.git
+cd prometheus-cpp
+git submodule init && git submodule update
 ```
 
-### 3.2.2 RPM Build
+Option 1. Build and install from source:
 
 ```bash
-# Method 1: make rpm (automatically downloads source archive and runs rpmbuild)
+mkdir build && cd build
+cmake .. -DBUILD_SHARED_LIBS=ON -DENABLE_PULL=ON -DENABLE_PUSH=OFF -DCMAKE_INSTALL_LIBDIR=lib64
+make -j$(nproc) && sudo make install
+```
+
+> **Note:** These flags install headers to `/usr/local/include/` and shared libraries to `/usr/local/lib64/`. When `/usr/local/lib64` exists, the `Makefile` adds it to the linker search path and `rpath`, so you do not need to set `LD_LIBRARY_PATH`.
+
+Option 2. Package and install as an RPM (run from the `prometheus-cpp` source root):
+
+```bash
+cmake -B _build -DCPACK_GENERATOR=RPM -DBUILD_SHARED_LIBS=ON
+cmake --build _build --target package --parallel $(nproc)
+rpm -ivh _build/prometheus-cpp-*.rpm
+```
+
+## Build and install
+
+### Build and install from source
+
+Run the commands below to install dependencies, build both binaries, and run unit tests:
+
+```bash
+# Install repository dependencies if needed
+make deps
+
+# Build filetrace and filetrace-tui
+make
+
+# Build in debug mode (enables GALA_DEBUG and bpf_printk output; clean first when switching flags)
+# Read kernel debug output at runtime with: cat /sys/kernel/debug/tracing/trace_pipe
+make clean && make DEBUG=1
+
+# Run unit tests
+make test
+```
+
+Install the binaries, default configuration file, and systemd service file:
+
+```bash
+# Install to system directories
+make install
+
+# Install to a custom staging root
+make install DESTDIR=/your/install/path
+```
+
+### Build and install an RPM package
+
+Build the RPM with `make rpm` or with `rpmbuild` directly:
+
+```bash
+# Option 1: Fetch the remote master.zip archive and run rpmbuild (packages the remote archive, not uncommitted local changes)
 make rpm
 
-# Method 2: manual
-# wget -O ~/rpmbuild/SOURCES/master.zip https://raw.atomgit.com/openeuler/gala-filetrace/archive/refs/heads/master.zip
-# git clone https://atomgit.com/openeuler/gala-filetrace.git
-# rpmbuild -ba config/gala-filetrace.spec
+# Option 2: Download the source archive and build manually
+mkdir -p ~/rpmbuild/SOURCES
+wget -O ~/rpmbuild/SOURCES/master.zip https://raw.atomgit.com/openeuler/gala-filetrace/archive/refs/heads/master.zip
+rpmbuild -ba config/gala-filetrace.spec
 ```
 
-After successful build, the gala-filetrace RPM package will be located in the ~/rpmbuild/RPMS/\<arch> directory.
-
-## 3.3 Installation
-
-### 3.3.1 Compilation Installation
+After the build finishes, install or upgrade the generated package from `~/rpmbuild/RPMS/`:
 
 ```bash
-#default install
-# make install
-#Custom installation dir
-# make install DESTDIR=/your/install/path
+# Fresh install
+rpm -ivh ~/rpmbuild/RPMS/$(uname -m)/gala-filetrace-*.rpm
+
+# Upgrade (reload systemd and restart the service so updated unit limits take effect)
+rpm -Uvh ~/rpmbuild/RPMS/$(uname -m)/gala-filetrace-*.rpm
+systemctl daemon-reload
+systemctl restart gala-filetrace
 ```
 
-### 3.3.2 RPM Installation
+## Usage
+
+### Daemon mode
+
+Run `filetrace` directly to load `/etc/gala-filetrace/gala-filetrace.json`, or pass `-c` to specify another file:
 
 ```bash
-cd ~/rpmbuild/RPMS/<arch>
-rpm -ivh gala-filetrace-<version>-<release>.<arch>.rpm
+filetrace
+filetrace -c /path/to/gala-filetrace.json
 ```
 
-## 3.4 Startup
-
-* Start via command
+To manage `filetrace` with systemd, start the service:
 
 ```bash
-# filetrace
+systemctl start gala-filetrace
 ```
 
-* Start via systemd service
+### Single-file trace mode
+
+Pass `-f` with an existing absolute path to match that file in addition to `config_list`. `filetrace` prints matched events to stdout and writes them to the log file. It skips Prometheus metric updates, event publishing, and memory caching. Startup still requires a complete configuration file and initializes the Prometheus exporter.
 
 ```bash
-# systemctl start gala-filetrace
+filetrace -f /etc/hosts
 ```
 
-## 3.5 Configuration Description
+### Terminal UI mode
 
-Configuration description (default path `/etc/gala-filetrace/gala-filetrace.json`, overridable via `-c`):
-| Configuration Item | Type | Default | Description |
+Add the paths you want to watch to `config_list`, then start the `top`-style interface with `-t`. The `-t` mode reads only `config_list`. It ignores `skip_processes_list` and `max_dir_level`, and matches events by longest directory prefix.
+
+```bash
+# Monitor paths listed in config_list
+filetrace -t
+
+# Specify a config file and refresh interval (-r accepts 100 to 60000 ms, default 1000 ms)
+filetrace -t -c /path/to/gala-filetrace.json -r 500
+
+# Run the standalone demo without loading eBPF (filetrace-tui requires -d and also accepts -c and -r)
+filetrace-tui -d
+```
+
+The terminal interface has four sections:
+
+- Top status bar. Shows the sample interval, total event count, process entry count in the stats table, monitored path count, and current time.
+- Upper `Monitored Files` panel. Shows per-path operation counts (`OPS`, `WRITE`, `UNLINK`, `RENAME`, and `OTHER`).
+- Lower process table. Shows `PID`, `PPID`, `USER` (numeric UID), `%CPU`, `%MEM`, `OPS`, and `COMMAND` (process `comm`).
+- Bottom status bar. Shows the active focus panel, sort column and direction, and key hints.
+
+The table below lists the supported keyboard and mouse controls:
+
+| Input | Action |
+| :--- | :--- |
+| `h` or `?` | Toggle the help view while sampling continues |
+| `q` or `Q` | Quit from the main view. Press `q` in the help view to return to the main view |
+| `Tab` | Switch focus between the monitored files panel and the process table |
+| `Up`, `Down`, `j`, or `k` | Move the selection when the process table has focus, or scroll when the files panel has focus |
+| `PageUp`, `PageDown`, `Home`, or `End` | Page through or jump to the first or last row of the focused panel |
+| `Left` or `Right` | Scroll horizontally to inspect longer process names when the process table has focus |
+| Click `%MEM`, `%CPU`, or `OPS` header | Sort by that column in descending order. Click the active column again to toggle ascending or descending order |
+| `s` or `S` | Cycle the sort column through `OPS`, `%MEM`, and `%CPU`, and reset to descending order |
+| `/` | Reverse the current sort direction |
+| Left-click a process row | Select that process. Click an empty area outside rows and headers to clear the selection |
+| `Enter` | Open the detail view for the highlighted process (with per-path operation counts) when the process table has focus. Press `Enter` in the detail view to return |
+| `Esc` | Return from the help or detail view. In the main view, clear the selection first, or quit if nothing is selected |
+
+## Configuration reference
+
+The default configuration file is `/etc/gala-filetrace/gala-filetrace.json`. Pass `-c` at startup to use a different file.
+
+| Key | Type | Code default | Description |
 | :--- | :--- | :--- | :--- |
-| host_id | string | none | Host UUID, **required**, startup fails if empty |
-| domain_name | string | none | Domain / data center where the host resides, **required** |
-| cluster_id | string | `""` | Cluster ID, optional |
-| config_list | array | none | Absolute paths of config files to monitor, **required and non-empty** |
-| skip_processes_list | array | none | Process names to ignore (noise processes), **required** |
-| ragdoll_api | string | none | gala-ragdoll receiving address |
-| publish | bool | `false` | Whether to push events to ragdoll; also enables the built-in HTTP Server |
-| exporter_address | string | `0.0.0.0:8080` | Prometheus Exporter listening address |
-| server | string | `0.0.0.0` | Listening address of the config/query API (must be a valid IPv4) |
-| port | int | `8080` | Listening port of the config/query API |
-| cache_data | bool | `false` | Whether to cache events in memory for `/monitor_file_status` |
-| cache_timeout_seconds | int | `30` | Timeout (seconds) for Prometheus gauge cache records |
-| max_event_queue_size | int | `1000` | Maximum number of events kept in the memory queue |
-| max_dir_level | int | `4` | Maximum directory depth allowed for `config_list` paths |
-| log_level | string | `info` | Log level (debug/info/warn/error) |
-| log_file | string | `/var/log/filetrace.log` | Log file path |
-| log_size | int | `100` | Maximum size of a single log file (MB) |
+| `host_id` | string | None (**Required**) | Host identifier. Startup fails if empty |
+| `domain_name` | string | None (**Required**) | Host domain or data center. Startup fails if empty |
+| `cluster_id` | string | `""` | Cluster identifier |
+| `config_list` | array | None (**Required**) | Absolute paths of monitored configuration files. Cannot be empty |
+| `skip_processes_list` | array | None (**Required**) | Process names to ignore. May be an empty array `[]` |
+| `ragdoll_api` | string | None (**Required**) | Target URL for `gala-ragdoll`. Keep this key present even when `publish` is `false` |
+| `publish` | bool | `false` | Enables asynchronous event publishing to `gala-ragdoll` and starts the built-in HTTP server |
+| `exporter_address` | string | `0.0.0.0:8080` | Prometheus exporter listen address. The default config file sets `0.0.0.0:9090`. Avoid port conflicts with `server:port` when `publish` is `true` |
+| `server` | string | `0.0.0.0` | HTTP API listen address. Must be a valid IPv4 address |
+| `port` | int | `8080` | HTTP API listen port. Valid range is `1` to `65535` |
+| `cache_data` | bool | `false` | Caches matched events in memory for `/monitor_file_status` |
+| `cache_timeout_seconds` | int | `30` | Retention time in seconds for Prometheus gauge series. Non-positive values fall back to `30` |
+| `max_event_queue_size` | int | `1000` | Maximum events kept in the in-memory query queue. Non-positive values fall back to `1000` |
+| `max_publish_queue_size` | int | `10000` | Maximum events in the async publish queue. Values below `1` fall back to `10000`, values above `100000` are capped at `100000`, and the oldest event is dropped when full |
+| `max_dir_level` | int | `4` | Maximum directory depth allowed in `config_list`. Non-positive values fall back to `4`. The eBPF probe captures at most 4 parent directories, 15 bytes per directory name, and 63 bytes per filename |
+| `log_level` | string | `info` | Log level (`debug`, `info`, `warn`, or `error`). Unknown values fall back to `info` |
+| `log_file` | string | `/var/log/filetrace.log` | Log file path |
+| `log_size` | int | `100` | Log rotation threshold in MB. Set `0` to disable rotation. Negative values fail startup |
 
-Visit <http://IP:9090/Metrics> in a browser to view monitoring metrics.
+### View Prometheus metrics
 
-## 3.6 API Endpoints
+With the default configuration file, scrape `http://<IP>:9090/metrics` (or the address configured in `exporter_address`) to read these metrics:
 
-The built-in HTTP Server is started only when `publish` is `true` (listening on `server:port`) and provides the endpoints below. `POST /filetrace` and `GET /filetrace` are always available once the server is up; `/monitor_file_status` is registered only when `cache_data` is `true`.
+- `file_access_total`: Counter for total matched file events.
+- `filetrace_info_record`: Gauge created after the first matched event. Its value is `pid`, and it carries `operation`, `cmd`, `pid`, `ppid`, `uid`, `gid`, `inode`, and `file` labels.
+- `filetrace_info_last_access_seconds`: Gauge that records the Unix timestamp of the latest access. It shares the same labels and the 4096-series cap with `filetrace_info_record`, and expired series are removed automatically.
 
-### 3.6.1 Add / remove a monitored file
+## HTTP API reference
 
-```
+The built-in HTTP server starts only when `publish` is `true` and listens on `server:port`. `POST /filetrace` and `GET /filetrace` are always registered. `GET /monitor_file_status` is registered only when `cache_data` is `true`.
+
+> **Security note:** The built-in HTTP server has no authentication or TLS, and `server` defaults to `0.0.0.0`. When you enable `publish`, bind `server` to `127.0.0.1` or restrict access with firewall rules.
+
+### Add or remove a monitored file
+
+Send a JSON request to add or remove a path:
+
+```http
 POST /filetrace
 Content-Type: application/json
 
 {"conf": "/etc/hosts", "action": "add"}
 ```
 
-- `action` is `add` or `remove`; `conf` is the absolute path of a config file.
-- On success the change is persisted back to the config file.
-- Response: `200` on success (`Configuration updated successfully`); `400` for invalid parameters; `500` when writing to disk fails.
+- Set `action` to `add` or `remove`, and set `conf` to an absolute path within `max_dir_level`.
+- The server writes successful updates back atomically to the active configuration file.
+- Status codes: `200` (`Configuration updated successfully`) on success, `400` on invalid input or path, and `500` if persisting the file fails.
 
-Query the current monitored list:
+To list the currently monitored files, send:
 
-```
+```http
 GET /filetrace
 ```
 
@@ -220,14 +275,16 @@ Example response:
 }
 ```
 
-### 3.6.2 Query monitored events
+### Query cached events
 
-```
+Fetch and dequeue cached events from the in-memory queue:
+
+```http
 GET /monitor_file_status?count=10
 ```
 
-- `count` is the number of events to return; defaults to `10` when missing/invalid, capped at `max_event_queue_size`.
-- `200` when events are returned; `204` with `status` `no_event` when the queue is empty.
+- `count` specifies how many events to dequeue. If `count` is omitted, non-positive, or greater than `max_event_queue_size`, the server returns up to `10` events.
+- The server returns `200` when events are available, and `204` when the queue is empty. Rely on the `204` status code rather than any response body.
 
 Example response:
 
@@ -253,20 +310,25 @@ Example response:
 }
 ```
 
-# 4. QA
+## Troubleshooting
 
-## 4.1 The following log appears in dmesg
+### `RLIMIT_MEMLOCK` permission error when loading eBPF
 
 ```text
 permission error while running as root; try raising 'ulimit -l'? current value: 64.0 KiB.
- ```
+```
 
-Cause: loading eBPF programs requires raising `RLIMIT_MEMLOCK` (the maximum amount of lockable memory); the default 64 KiB is insufficient.
+On kernels that account BPF memory against `RLIMIT_MEMLOCK`, loading the eBPF program requires a higher locked-memory limit. In `DEBUG=1` builds, `libbpf` prints the warning above to stderr.
 
-* Started as a systemd service (recommended): `config/gala-filetrace.service` already sets `LimitMEMLOCK=infinity`, so no manual step is needed.
-
-* When running `filetrace` directly from the command line, raise the limit in the current shell first:
+- Start through systemd (recommended): `config/gala-filetrace.service` already sets `LimitMEMLOCK=infinity`. After you update the service file with `make install`, reload systemd and restart the service:
 
 ```bash
-# ulimit -l 819200  
+systemctl daemon-reload
+systemctl restart gala-filetrace
+```
+
+- If you run `filetrace` directly from a shell, raise the limit in that shell first:
+
+```bash
+ulimit -l 819200
 ```

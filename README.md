@@ -1,249 +1,262 @@
-# 1.gala-filetrace
+# gala-filetrace
 
 [English](./README.en.md) | 简体中文
 
-gala-filetrace是A-OPS中一个功能组件，主要用于对openEuler系统中配置文件实时监控，也可以监控信息推送到gala-ragdoll。
+`gala-filetrace` 是 A-OPS 的配置文件实时监控组件，基于 eBPF 在内核态捕获对指定配置文件的修改，并将事件导出到 Prometheus、推送至 `gala-ragdoll`，或在终端界面实时展示。
 
-## 功能介绍
+主要功能：
 
-1. 支持监控以下命令和系统调用：
-   * 命令：vim/vi、sed、echo、cp、mv
-   * 系统调用：write
-2. 支持对接 Prometheus
-3. 提供API设置监控文件
-4. web UI(待开发）
+- 在系统调用或内核函数入口监控常见文件修改行为（如 `vim`/`vi`、`sed`、`echo`、`cp`、`mv`、`rm` 触发的 `unlinkat`、`rename`（仅 x86）、`renameat`/`renameat2`、`write`、`copy_file_range`；内核 6.6 及以上自动切换至 `fentry/security_file_permission` 与 `fentry/vfs_copy_file_range`）。
+- 暴露 Prometheus 监控指标（`/metrics`）。
+- 通过异步队列将变更事件推送到 `gala-ragdoll`，并提供 HTTP API 动态增删监控路径及查询缓存事件。
+- 提供 `top` 风格的终端监控界面（`filetrace -t`）与独立演示工具（`filetrace-tui -d`）。
 
----
+## 架构概览
 
-# 2.实现架构
-
-gala-filetrace 基于 eBPF 实现对配置文件变更的内核态采集与用户态处理，整体数据流如下：
-
-```text
-┌───────────────────────── 内核态 (eBPF) ─────────────────────────┐
-│  tracepoint/fentry 钩子                                          │
-│   - sys_enter_unlinkat / rename(at/at2) / execve                 │
-│   - sys_enter_copy_file_range / write (或 fentry security_*)     │
-│   - sched_process_exec                                           │
-│        │ 组装 struct event（pid/ppid/cmd/uid/gid/inode/路径链）  │
-│        ├──► exec_map (HASH)：缓存进程血缘，供用户态回溯 ptrace   │
-│        └──► events  (RINGBUF, 16MB)：投递文件事件到用户态        │
-└───────────────────────────────┬─────────────────────────────────┘
-                                │ ring_buffer__poll
-┌───────────────────────────────▼───── 用户态 ────────────────────┐
-│  handle_event → PostData::process_event                          │
-│        │ is_valid_event 过滤（路径命中 config_list、跳过噪声进程）│
-│        ├──► PrometheusExporter：更新 file_access_total / gauge    │
-│        ├──► curl HTTP POST → gala-ragdoll（publish=true 时）      │
-│        └──► cache_event：缓存到内存队列，供 API 查询             │
-│                                                                  │
-│  cpp-httplib HTTP Server（server:port）提供监控文件配置/查询 API │
-└──────────────────────────────────────────────────────────────────┘
-```
+![gala-filetrace 架构图](img/architecture.svg)
 
 核心模块：
 
 | 模块 | 文件 | 职责 |
 | :--- | :--- | :--- |
-| eBPF 程序 | `src/filetrace.bpf.c` | 挂载系统调用/VFS 钩子，采集事件并写入 ring buffer |
-| 主程序 | `src/filetrace.cpp` | 加载/attach skeleton，轮询 ring buffer 并分发事件 |
-| 事件处理 | `src/post.cpp` | 过滤、配置加载、推送 ragdoll、进程血缘回溯、HTTP API |
-| 指标导出 | `src/exporter.cpp` | 对接 Prometheus，暴露 counter/gauge 指标 |
-| 日志 | `src/logger.cpp` | 分级日志与文件轮转 |
+| eBPF 程序 | `src/filetrace.bpf.c` | 挂载 tracepoint/fentry 钩子，记录父进程信息并向 ring buffer 写入文件事件 |
+| 主程序 | `src/filetrace.cpp` | 解析参数，按当前内核版本选择钩子，轮询 ring buffer 并分发到守护进程或 TUI |
+| 事件处理与 API | `src/post.cpp` | 加载配置、过滤事件、回溯进程树、异步推送 `gala-ragdoll` 并提供 HTTP API |
+| 指标导出 | `src/exporter.cpp` | 暴露 Prometheus `/metrics` 端点，维护计数器与带超时淘汰的 Gauge |
+| 日志 | `src/logger.cpp` | 分级日志输出与按大小轮转 |
+| TUI 统计聚合 | `src/stats.cpp` | 按文件与进程聚合操作计数，按 LRU 淘汰并提供统计快照 |
+| 终端界面 | `src/tui.cpp` | 基于 `ncurses` 绘制监控文件面板、进程表、帮助页与详情页 |
+| 独立 TUI 入口 | `src/tui_main.cpp` | 独立演示程序 `filetrace-tui`，使用模拟事件驱动界面 |
 
-# 3.编译和运行
+## 环境与依赖
 
-目前适配支持的openEuler版本:
-| 系统版本      | 架构         |  适配          |说明          |
-| :---         |    :----:   |          ---: |  ---: |
-| openEuler 2203_SP3   | aarch64       |  OK   |无  |
-| openEuler 2203_SP3   | x86           |  OK   |无  |
-| openEuler 2403_SP1   | aarch64       |  OK   |  |
-| openEuler 2403_SP1   | x86           |  OK   |  |
-| openEuler 2403_SP4   | aarch64       |  OK   |  |
-| openEuler 2403_SP4   | x86           |  OK   |  |
-| openEuler 2503       | aarch64       |  OK   |  |
-| openEuler 2503       | x86           |  OK   |  |
+已验证的 openEuler 版本与架构：
 
-## 3.1 依赖安装
+| 系统版本 | 架构 | 状态 |
+| :--- | :--- | :--- |
+| openEuler 22.03 LTS SP3 | aarch64 / x86_64 | 支持 |
+| openEuler 24.03 LTS SP1 | aarch64 / x86_64 | 支持 |
+| openEuler 24.03 LTS SP4 | aarch64 / x86_64 | 支持 |
+| openEuler 25.03 | aarch64 / x86_64 | 支持 |
 
-### 3.1.1 依赖安装（仓库存在）
+### 系统仓库依赖
 
-| 系统版本      | 依赖安装         |
-| :---         |    :----:   |
-| openEuler 2203_SP3   | # yum install bpftrace libcurl-devel libbpf-devel cpp-httplib-devel zlib-devel nlohmann-json-devel bpftool clang llvm   |
----
-<font color="red">注意：cpp-httplib 版本小于 0.22.0 时，cpp-httplib-devel 替换为 cpp-httplib；libbpf 版本 0.8 以上</font>
-
----
-
-### 3.1.2 依赖安装（仓库不存在）
-
-* 源码安装
+推荐直接通过 `Makefile` 安装全部仓库依赖：
 
 ```bash
-# git clone https://atomgit.com/gh_mirrors/pr/prometheus-cpp.git
-# cd prometheus-cpp
-# git submodule init && git submodule update
-# mkdir build && cd build
-# cmake .. -DBUILD_SHARED_LIBS=ON -DENABLE_PULL=ON -DENABLE_PUSH=OFF
-# make -j && sudo make install
+make deps
 ```
 
----
-<font color="red">注意：源码安装的prometheus-cpp库默认安装位置/usr/local/include/</font>
-
----
-
-* RPM包安装
+如需手动安装，执行以下命令：
 
 ```bash
-#run cmake
-# cmake -B_build -DCPACK_GENERATOR=RPM -DBUILD_SHARED_LIBS=ON # or OFF for static libraries
-
-#build and package
-# cmake --build _build --target package --parallel $(nproc)
-/root/prometheus-cpp/_build/prometheus-cpp-<version>-<release>.<arch>.rpm
+yum install -y clang llvm bpftool libcurl-devel libbpf-devel cpp-httplib-devel zlib-devel nlohmann-json-devel ncurses-devel
 ```
 
-## 3.2 编译
+> **注意**：
+> - `cpp-httplib` 版本低于 `0.22.0` 时，手动安装需将 `cpp-httplib-devel` 替换为 `cpp-httplib`；`libbpf` 版本需不低于 `0.8`。
+> - 编译依赖宿主机可读的 `/sys/kernel/btf/vmlinux`（用于 `bpftool` 生成 `vmlinux.h`）。编译 `prometheus-cpp` 或构建 RPM 还需安装 `cmake` 和 `rpm-build`。
 
-### 3.2.1 直接编译
+### 安装 `prometheus-cpp`
+
+`prometheus-cpp` 未收录在默认仓库中，可先拉取源码及子模块，再选择源码安装或打成 RPM 安装。
 
 ```bash
-#编译之前安装依赖包
-# make deps
-# make
-#调试模式：make DEBUG=1 定义 GALA_DEBUG 宏，BPF 侧通过 bpf_printk 输出调试信息
-#实时查看：cat /sys/kernel/debug/tracing/trace_pipe
-# make DEBUG=1
+git clone https://atomgit.com/gh_mirrors/pr/prometheus-cpp.git
+cd prometheus-cpp
+git submodule init && git submodule update
 ```
 
-### 3.2.2 rpm 构建
+方式一：源码编译安装
 
 ```bash
-# 方式一：make rpm（自动下载源码包并执行 rpmbuild）
+mkdir build && cd build
+cmake .. -DBUILD_SHARED_LIBS=ON -DENABLE_PULL=ON -DENABLE_PUSH=OFF -DCMAKE_INSTALL_LIBDIR=lib64
+make -j$(nproc) && sudo make install
+```
+
+> **注意**：以上参数会将头文件安装到 `/usr/local/include/`、共享库安装到 `/usr/local/lib64/`。本仓库 `Makefile` 在检测到 `/usr/local/lib64` 时会自动附加链接路径与 `rpath`，无需额外设置 `LD_LIBRARY_PATH`。
+
+方式二：打包为 RPM 后安装（在 `prometheus-cpp` 源码根目录执行）
+
+```bash
+cmake -B _build -DCPACK_GENERATOR=RPM -DBUILD_SHARED_LIBS=ON
+cmake --build _build --target package --parallel $(nproc)
+rpm -ivh _build/prometheus-cpp-*.rpm
+```
+
+## 编译与安装
+
+### 源码编译与安装
+
+```bash
+# 安装仓库依赖（如尚未安装）
+make deps
+
+# 编译 filetrace 与 filetrace-tui
+make
+
+# 调试模式编译（开启 GALA_DEBUG，通过 bpf_printk 输出调试日志；切换选项前先 clean）
+# 运行时可执行 cat /sys/kernel/debug/tracing/trace_pipe 查看
+make clean && make DEBUG=1
+
+# 运行单元测试
+make test
+```
+
+安装二进制、默认配置文件及 systemd 服务文件：
+
+```bash
+# 默认安装到系统目录
+make install
+
+# 安装到指定前缀目录
+make install DESTDIR=/your/install/path
+```
+
+### RPM 打包与安装
+
+```bash
+# 方式一：自动拉取远端 master.zip 并执行 rpmbuild（注意：打包的是远端归档而非本地未提交改动）
 make rpm
 
-# 方式二：手动执行
-# wget -O ~/rpmbuild/SOURCES/master.zip https://raw.atomgit.com/openeuler/gala-filetrace/archive/refs/heads/master.zip
-# git clone https://atomgit.com/openeuler/gala-filetrace.git
-# rpmbuild -ba config/gala-filetrace.spec  
+# 方式二：手动准备源码包并构建
+mkdir -p ~/rpmbuild/SOURCES
+wget -O ~/rpmbuild/SOURCES/master.zip https://raw.atomgit.com/openeuler/gala-filetrace/archive/refs/heads/master.zip
+rpmbuild -ba config/gala-filetrace.spec
 ```
 
-构建成功后，在~/rpmbuild/RPMS/\<arch>目录下存在gala-filetrace的rpm包。
-
-## 3.3 终端 UI（top 风格）
-
-在配置文件 `/etc/gala-filetrace/gala-filetrace.json` 的 `config_list` 中配置需要监控的文件，然后以 TUI 模式运行：
+构建完成后，从 `~/rpmbuild/RPMS/` 对应架构目录安装或升级生成的 RPM 包：
 
 ```bash
-# TUI 模式（读取 config_list，实时显示哪些进程修改了监控文件）
+# 全新安装
+rpm -ivh ~/rpmbuild/RPMS/$(uname -m)/gala-filetrace-*.rpm
+
+# 覆盖升级（升级后建议重新加载并重启服务，使更新后的 systemd 限制立即生效）
+rpm -Uvh ~/rpmbuild/RPMS/$(uname -m)/gala-filetrace-*.rpm
+systemctl daemon-reload
+systemctl restart gala-filetrace
+```
+
+## 运行方式
+
+### 守护进程模式
+
+直接运行（默认读取 `/etc/gala-filetrace/gala-filetrace.json`，可用 `-c` 指定其他路径）：
+
+```bash
+filetrace
+filetrace -c /path/to/gala-filetrace.json
+```
+
+通过 systemd 管理服务：
+
+```bash
+systemctl start gala-filetrace
+```
+
+### 单文件跟踪模式
+
+使用 `-f` 指定单个已存在的绝对路径，会在原 `config_list` 之外额外匹配该文件；命中后仅打印并记录日志，跳过指标更新、事件推送与内存缓存（启动时仍需完整配置文件并初始化 Exporter）：
+
+```bash
+filetrace -f /etc/hosts
+```
+
+### 终端监控模式
+
+在配置文件的 `config_list` 中填写需要监控的路径后，以 `-t` 启动 `top` 风格界面（`-t` 仅读取 `config_list`，不应用 `skip_processes_list` 与 `max_dir_level`，支持按目录前缀最长匹配）：
+
+```bash
+# 实时监控 config_list 中的路径
 filetrace -t
 
-# 指定配置文件 / 刷新间隔
+# 指定配置文件与刷新间隔（-r 范围为 100~60000 ms，默认 1000 ms）
 filetrace -t -c /path/to/gala-filetrace.json -r 500
 
-# 独立预览（不加载 eBPF，用模拟数据演示界面）
+# 独立模拟演示（不加载 eBPF；filetrace-tui 必须带 -d 运行，同样支持 -c 和 -r）
 filetrace-tui -d
 ```
 
-界面分为三部分：顶部状态栏（事件总数、进程数、刷新时间）、上方"Monitored Files"面板（每个监控文件的操作分类计数：OPS/WRITE/UNLINK/RENAME/OTHER）、下方进程表（PID/PPID/USER/%CPU/%MEM/OPS/COMMAND）。
+界面由四部分组成：
 
-按键说明：
+- 顶部状态栏：显示采样间隔、事件总数、统计表中的进程条目数、监控路径数与当前时间。
+- 上方 `Monitored Files` 面板：按监控路径统计操作次数（`OPS`/`WRITE`/`UNLINK`/`RENAME`/`OTHER`）。
+- 下方进程表：显示 `PID`、`PPID`、`USER`（数字 UID）、`%CPU`、`%MEM`、`OPS` 与 `COMMAND`（进程名 `comm`）。
+- 底部状态栏：显示当前焦点面板、排序列与方向、常用快捷键提示。
 
-| 按键 | 操作 |
-| ---- | ---- |
-| h / ? | 打开/关闭帮助，仍继续采样 |
-| q | 主界面退出；帮助/详情页返回 |
-| Tab | 切换设备 / 进程列表焦点 |
-| 上下箭头、j / k | 进程焦点时移动选择；设备焦点时滚动列表 |
-| PageUp / PageDown、Home / End | 按当前焦点翻页，或跳到首行 / 末行 |
-| 左右箭头 | 进程焦点时横向查看长命令行 |
-| 鼠标左键点击 %MEM / %CPU / OPS 表头 | 切换排序列时默认降序，再点当前列切换升降序 |
-| s / S | 按 OPS → %MEM → %CPU 循环切换排序列，每次切换恢复降序 |
-| / | 反转当前排序方向 |
-| 鼠标左键点击进程行 | 选中进程；点击排序表头以外的非进程区域取消选择 |
-| Enter | 打开选中进程的详情；详情页内返回进程列表 |
-| Esc | 帮助/详情返回；列表中先取消选择，无选择时退出 |
+交互按键与鼠标操作：
 
-## 3.4 安装
+| 操作 | 效果 |
+| :--- | :--- |
+| `h` / `?` | 打开或关闭帮助页（后台继续采样） |
+| `q` / `Q` | 主界面退出；帮助页按 `q` 返回主界面 |
+| `Tab` | 在监控文件面板与进程表之间切换焦点 |
+| `↑` / `↓`、`j` / `k` | 进程焦点下移动选中行；文件焦点下滚动列表 |
+| `PageUp` / `PageDown`、`Home` / `End` | 按当前焦点翻页或跳至首行/末行 |
+| `←` / `→` | 进程焦点下横向滚动查看较长的进程名 |
+| 点击 `%MEM` / `%CPU` / `OPS` 表头 | 切换排序列（默认降序），再次点击当前列切换升降序 |
+| `s` / `S` | 按 `OPS` → `%MEM` → `%CPU` 循环切换排序列（重置为降序） |
+| `/` | 反转当前排序方向 |
+| 左键点击进程行 | 选中该进程；点击非进程行或表头外区域取消选中 |
+| `Enter` | 进程面板聚焦时打开当前光标所在进程的详情页（展示按路径统计的操作次数）；在详情页中返回进程列表 |
+| `Esc` | 帮助页/详情页返回主界面；主界面有选中行时先取消选中，无选中时退出 |
 
-### 3.4.1 编译安装
+## 配置参考
 
-```bash
-#default install
-# make install
-#Custom installation dir
-# make install DESTDIR=/your/install/path
-```
+默认配置文件位于 `/etc/gala-filetrace/gala-filetrace.json`，启动时可通过 `-c` 覆盖。
 
-### 3.4.2 rpm 安装
-
-```bash
-cd ~/rpmbuild/RPMS/<arch>
-rpm -ivh gala-filetrace-<version>-<release>.<arch>.rpm
-```
-
-## 3.4 启动
-
-* 通过命令启动
-
-```bash
-# filetrace
-```
-
-* 通过 systemd 服务启动
-
-```bash
-# systemctl start gala-filetrace
-```
-
-## 3.5 配置说明
-
-配置说明（配置文件默认路径 `/etc/gala-filetrace/gala-filetrace.json`，可用 `-c` 指定）:
-| 配置项 | 类型 | 默认值 | 说明 |
+| 配置项 | 类型 | 代码默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| host_id | string | 无 | 主机 UUID，**必填**，为空时启动失败 |
-| domain_name | string | 无 | 主机所在域/数据中心，**必填** |
-| cluster_id | string | `""` | 集群 ID，可选 |
-| config_list | array | 无 | 需监控的配置文件绝对路径列表，**必填且不能为空** |
-| skip_processes_list | array | 无 | 忽略的进程名列表（噪声进程），**必填** |
-| ragdoll_api | string | 无 | gala-ragdoll 接收地址 |
-| publish | bool | `false` | 是否将事件推送到 ragdoll，为 `true` 时启用内置 HTTP Server |
-| exporter_address | string | `0.0.0.0:8080` | Prometheus Exporter 监听地址 |
-| server | string | `0.0.0.0` | 配置/查询 API 的监听地址（需为合法 IPv4） |
-| port | int | `8080` | 配置/查询 API 的监听端口 |
-| cache_data | bool | `false` | 是否在内存缓存事件以供 `/monitor_file_status` 查询 |
-| cache_timeout_seconds | int | `30` | Prometheus gauge 缓存记录的超时秒数 |
-| max_event_queue_size | int | `1000` | 事件内存队列保留的最大条数 |
-| max_dir_level | int | `4` | `config_list` 路径允许的最大目录层级 |
-| log_level | string | `info` | 日志级别（debug/info/warn/error） |
-| log_file | string | `/var/log/filetrace.log` | 日志文件路径 |
-| log_size | int | `100` | 单个日志文件大小上限（MB） |
+| `host_id` | string | 无（**必填**） | 主机标识，为空时启动失败 |
+| `domain_name` | string | 无（**必填**） | 主机所在域或数据中心，为空时启动失败 |
+| `cluster_id` | string | `""` | 集群 ID |
+| `config_list` | array | 无（**必填**） | 监控的配置文件绝对路径列表，不能为空 |
+| `skip_processes_list` | array | 无（**必填**） | 需要忽略的进程名列表（可为空数组 `[]`） |
+| `ragdoll_api` | string | 无（**必填**） | `gala-ragdoll` 接收接口 URL；即使 `publish` 为 `false`，配置中也需保留该键 |
+| `publish` | bool | `false` | 是否异步推送事件到 `gala-ragdoll`；为 `true` 时同时启动内置 HTTP Server |
+| `exporter_address` | string | `0.0.0.0:8080` | Prometheus Exporter 监听地址（仓库默认配置文件为 `0.0.0.0:9090`；`publish` 为 `true` 时需避免与 `server:port` 端口冲突） |
+| `server` | string | `0.0.0.0` | HTTP API 监听地址，须为合法 IPv4 |
+| `port` | int | `8080` | HTTP API 监听端口，有效范围 `1`–`65535` |
+| `cache_data` | bool | `false` | 是否在内存队列缓存事件，供 `/monitor_file_status` 查询 |
+| `cache_timeout_seconds` | int | `30` | Prometheus Gauge 指标序列保留时间（秒）；非正数回退为 `30` |
+| `max_event_queue_size` | int | `1000` | 内存事件队列最大条数；非正数回退为 `1000` |
+| `max_publish_queue_size` | int | `10000` | 异步推送队列最大条数（小于 `1` 回退为 `10000`，上限为 `100000`，队满时丢弃最旧事件） |
+| `max_dir_level` | int | `4` | `config_list` 路径允许的最大目录层级；非正数回退为 `4`（内核侧最多采集 4 级父目录、每级目录名 15 字节、文件名 63 字节） |
+| `log_level` | string | `info` | 日志级别，可选 `debug`、`info`、`warn`、`error`（未知值回退为 `info`） |
+| `log_file` | string | `/var/log/filetrace.log` | 日志文件路径 |
+| `log_size` | int | `100` | 单个日志文件轮转阈值（MB）；`0` 表示禁用轮转，负数会导致启动失败 |
 
-浏览器访问 <http://IP:9090/Metrics>，可以查看监控指标。
+### 查看 Prometheus 指标
 
-## 3.6 API 接口
+使用默认配置启动后，访问 `http://<IP>:9090/metrics`（端口以 `exporter_address` 为准）可拉取以下指标：
 
-内置 HTTP Server 仅在 `publish` 为 `true` 时启动（监听 `server:port`），提供以下接口。其中 `POST /filetrace` 与 `GET /filetrace` 在服务启动后始终可用；`/monitor_file_status` 仅在 `cache_data` 为 `true` 时注册。
+- `file_access_total`：监控文件命中事件总计数（Counter）。
+- `filetrace_info_record`：首个命中事件后创建，按 `operation`、`cmd`、`pid`、`ppid`、`uid`、`gid`、`inode`、`file` 标签记录文件访问明细（Gauge，值为 `pid`）。
+- `filetrace_info_last_access_seconds`：与 `filetrace_info_record` 共用标签与 4096 组序列上限（超时自动清理），记录最近一次访问的 Unix 时间戳（Gauge）。
 
-### 3.6.1 添加/移除监控文件
+## HTTP API 参考
 
-```
+内置 HTTP Server 仅在 `publish` 为 `true` 时启动，监听 `server:port`。其中 `POST /filetrace` 与 `GET /filetrace` 始终可用；`GET /monitor_file_status` 仅在 `cache_data` 为 `true` 时注册。
+
+> **安全提示**：内置 HTTP Server 无认证与 TLS，默认 `server` 为 `0.0.0.0`。开启 `publish: true` 时建议将 `server` 设为 `127.0.0.1`，或通过防火墙限制可访问来源。
+
+### 添加或移除监控文件
+
+```http
 POST /filetrace
 Content-Type: application/json
 
 {"conf": "/etc/hosts", "action": "add"}
 ```
 
-- `action` 取 `add` 或 `remove`；`conf` 为配置文件绝对路径。
-- 更新成功后会回写持久化到配置文件。
-- 响应：成功 `200`（`Configuration updated successfully`）；参数非法 `400`；写盘失败 `500`。
+- `action` 取 `add` 或 `remove`，`conf` 为不超过 `max_dir_level` 的绝对路径。
+- 更新后会原子写回当前配置文件。
+- 状态码：成功返回 `200`（`Configuration updated successfully`）；参数或路径非法返回 `400`；写盘失败返回 `500`。
 
 查询当前监控列表：
 
-```
+```http
 GET /filetrace
 ```
 
@@ -256,14 +269,14 @@ GET /filetrace
 }
 ```
 
-### 3.6.2 查询监控事件
+### 查询缓存事件
 
-```
+```http
 GET /monitor_file_status?count=10
 ```
 
-- `count` 为返回条数，缺省或非法时取 `10`，上限为 `max_event_queue_size`。
-- 事件有返回时 `200`；队列为空时 `204` 且 `status` 为 `no_event`。
+- `count` 指定出队条数；缺省、非正数或超过 `max_event_queue_size` 时默认取 `10`。
+- 有事件返回 `200`；队列为空返回 `204`（无事件时以状态码 `204` 为准，勿依赖响应体）。
 
 响应示例：
 
@@ -289,20 +302,25 @@ GET /monitor_file_status?count=10
 }
 ```
 
-# 4.QA
+## 常见问题
 
-## 4.1 dmesg中出现以下日志
+### 加载 eBPF 时提示 `RLIMIT_MEMLOCK` 权限不足
 
 ```text
 permission error while running as root; try raising 'ulimit -l'? current value: 64.0 KiB.
- ```
+```
 
-原因：加载 eBPF 程序需要提升 `RLIMIT_MEMLOCK`（可锁定内存上限），默认的 64 KiB 不够用。
+在基于 `RLIMIT_MEMLOCK` 计费的内核上，加载 eBPF 程序需要更高的锁定内存上限（开启 `DEBUG=1` 时可从 stderr 看到上述 `libbpf` 提示）。
 
-* 通过 systemd 服务启动（推荐）：`config/gala-filetrace.service` 已配置 `LimitMEMLOCK=infinity`，无需再手动处理。
-
-* 通过命令行直接运行 `filetrace` 时，需先在当前 shell 提升限制：
+- 通过 systemd 服务启动（推荐）：`config/gala-filetrace.service` 已配置 `LimitMEMLOCK=infinity`。通过 `make install` 更新服务文件后，执行以下命令生效：
 
 ```bash
-# ulimit -l 819200
+systemctl daemon-reload
+systemctl restart gala-filetrace
+```
+
+- 通过命令行直接运行 `filetrace` 时，先在当前 shell 提高限制：
+
+```bash
+ulimit -l 819200
 ```
