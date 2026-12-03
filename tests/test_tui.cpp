@@ -29,6 +29,9 @@
 #include "tui.hpp"
 #undef private
 
+#define NCURSES_NOMACROS
+#include <ncurses.h>
+
 static const double TEST_TOTAL_MEM_KB = 1024.0 * 1024.0;  // 1 GiB
 
 static void test_constructor_should_clamp_refresh_ms()
@@ -375,6 +378,397 @@ static void test_clamp_cursors_should_bound_cursor_and_scroll()
     std::cout << "test_clamp_cursors_should_bound_cursor_and_scroll passed" << std::endl;
 }
 
+static TraceStats *make_stats_with_many_procs_and_devices(int num_procs, int num_devices)
+{
+    static TraceStats *stats = nullptr;
+    delete stats;
+    std::vector<std::string> paths;
+    for (int i = 0; i < num_devices; i++) {
+        paths.push_back("/dev/file" + std::to_string(i));
+    }
+    stats = new TraceStats(paths);
+    for (int i = 0; i < num_procs; i++) {
+        event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.pid = 1000 + (unsigned int)i;
+        ev.ppid = 1;
+        ev.uid = 0;
+        snprintf(ev.cmd, sizeof(ev.cmd), "proc_%d", i);
+        const std::string &path = paths[i % num_devices];
+        strncpy(ev.filename, path.c_str(), sizeof(ev.filename) - 1);
+        ev.flag = SYS_write;
+        for (int op = 0; op < i + 1; op++) {
+            stats->on_event(ev, path);
+        }
+    }
+    return stats;
+}
+
+static void test_handle_key_quit_and_escape()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+
+    // 'q' quits from Main
+    {
+        TuiApp app(stats, opts);
+        app.sample_once();
+        assert(app.running_.load());
+        app.handle_key('q');
+        assert(!app.running_.load());
+    }
+
+    // 'Q' quits from Main
+    {
+        TuiApp app(stats, opts);
+        app.sample_once();
+        app.handle_key('Q');
+        assert(!app.running_.load());
+    }
+
+    // Esc clears active selection first, then quits on the next press
+    {
+        TuiApp app(stats, opts);
+        app.sample_once();
+        app.selection_active_ = true;
+        app.selected_pid_ = app.proc_rows_[0].pid;
+
+        app.handle_key(27);
+        assert(app.running_.load());
+        assert(!app.selection_active_);
+        assert(app.selected_pid_ == 0);
+
+        app.handle_key(27);
+        assert(!app.running_.load());
+    }
+
+    // Unhandled key in Main is a no-op
+    {
+        TuiApp app(stats, opts);
+        app.sample_once();
+        app.handle_key('x');
+        assert(app.running_.load());
+        assert(app.page_ == Page::Main);
+        assert(app.focus_ == Focus::Procs);
+        assert(app.sort_col_ == SortColumn::Ops);
+        assert(app.sort_desc_);
+    }
+
+    std::cout << "test_handle_key_quit_and_escape passed" << std::endl;
+}
+
+static void test_handle_key_help_page_and_interception()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    // 'h' opens Help page
+    app.handle_key('h');
+    assert(app.page_ == Page::Help);
+
+    // Other keys are intercepted while on Help page
+    int ignored_keys[] = {'Q', '\t', 'j', 'k', KEY_DOWN, KEY_UP, 's', 'S', '/', '\n', KEY_LEFT};
+    for (int key : ignored_keys) {
+        app.handle_key(key);
+        assert(app.page_ == Page::Help);
+        assert(app.running_.load());
+        assert(app.focus_ == Focus::Procs);
+        assert(app.sort_col_ == SortColumn::Ops);
+        assert(app.sort_desc_);
+        assert(app.proc_cursor_ == 0);
+        assert(app.h_scroll_ == 0);
+    }
+
+    // Close initial Help page first, then verify 'h', '?', Esc, and 'q'
+    // each return to Main without quitting
+    app.handle_key('h');
+    assert(app.page_ == Page::Main);
+    assert(app.running_.load());
+
+    int close_keys[] = {'h', '?', 27, 'q'};
+    for (int i = 0; i < 4; i++) {
+        app.handle_key(i % 2 == 0 ? 'h' : '?');
+        assert(app.page_ == Page::Help);
+        app.handle_key(close_keys[i]);
+        assert(app.page_ == Page::Main);
+        assert(app.running_.load());
+    }
+
+    std::cout << "test_handle_key_help_page_and_interception passed" << std::endl;
+}
+
+static void test_handle_key_tab_switches_focus()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    assert(app.focus_ == Focus::Procs);
+    app.handle_key('\t');
+    assert(app.focus_ == Focus::Devices);
+    app.handle_key('\t');
+    assert(app.focus_ == Focus::Procs);
+    std::cout << "test_handle_key_tab_switches_focus passed" << std::endl;
+}
+
+static void test_handle_key_proc_navigation_and_paging()
+{
+    TraceStats &stats = *make_stats_with_many_procs_and_devices(10, 2);
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.proc_height_ = 4;  // 3 visible rows (1 line for column header)
+    app.sample_once();
+    assert(app.proc_rows_.size() == 10);
+
+    // Down / j move cursor down and anchor selection to row pid
+    app.handle_key(KEY_DOWN);
+    assert(app.proc_cursor_ == 1);
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == app.proc_rows_[1].pid);
+
+    app.handle_key('j');
+    assert(app.proc_cursor_ == 2);
+    assert(app.selected_pid_ == app.proc_rows_[2].pid);
+
+    // Up / k move cursor up
+    app.handle_key(KEY_UP);
+    assert(app.proc_cursor_ == 1);
+    assert(app.selected_pid_ == app.proc_rows_[1].pid);
+
+    app.handle_key('k');
+    assert(app.proc_cursor_ == 0);
+    assert(app.selected_pid_ == app.proc_rows_[0].pid);
+
+    // PageDown / PageUp step by (proc_height_ - 1) = 3
+    app.handle_key(KEY_NPAGE);
+    assert(app.proc_cursor_ == 3);
+    assert(app.selected_pid_ == app.proc_rows_[3].pid);
+
+    app.handle_key(KEY_PPAGE);
+    assert(app.proc_cursor_ == 0);
+    assert(app.selected_pid_ == app.proc_rows_[0].pid);
+
+    // End / Home jump to last and first rows and sync selected_pid_
+    app.handle_key(KEY_END);
+    assert(app.proc_cursor_ == 9);
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == app.proc_rows_[9].pid);
+
+    app.handle_key(KEY_HOME);
+    assert(app.proc_cursor_ == 0);
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == app.proc_rows_[0].pid);
+
+    // Home / End on empty process list must be safe no-ops
+    TuiApp empty_app(stats, opts);
+    empty_app.proc_rows_.clear();
+    empty_app.handle_key(KEY_HOME);
+    assert(!empty_app.selection_active_);
+    assert(empty_app.proc_cursor_ == 0);
+    empty_app.handle_key(KEY_END);
+    assert(!empty_app.selection_active_);
+    assert(empty_app.proc_cursor_ == 0);
+
+    std::cout << "test_handle_key_proc_navigation_and_paging passed" << std::endl;
+}
+
+static void test_handle_key_device_navigation_and_paging()
+{
+    TraceStats &stats = *make_stats_with_many_procs_and_devices(8, 8);
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.dev_height_ = 6;  // DEV_HEADER=2, separator=1 -> 3 visible rows, max_scroll=5
+    app.sample_once();
+    assert(app.snap_.devices.size() == 8);
+
+    app.handle_key('\t');
+    assert(app.focus_ == Focus::Devices);
+
+    // Down / j scroll device list without moving proc cursor or activating selection
+    app.handle_key(KEY_DOWN);
+    assert(app.device_scroll_ == 1);
+    assert(app.proc_cursor_ == 0);
+    assert(!app.selection_active_);
+
+    app.handle_key('j');
+    assert(app.device_scroll_ == 2);
+
+    // Up / k scroll back up
+    app.handle_key(KEY_UP);
+    assert(app.device_scroll_ == 1);
+    app.handle_key('k');
+    assert(app.device_scroll_ == 0);
+
+    // PageDown / PageUp step by visible (3), clamped to [0, 5]
+    app.handle_key(KEY_NPAGE);
+    assert(app.device_scroll_ == 3);
+    app.handle_key(KEY_NPAGE);
+    assert(app.device_scroll_ == 5);
+    app.handle_key(KEY_PPAGE);
+    assert(app.device_scroll_ == 2);
+    app.handle_key(KEY_PPAGE);
+    assert(app.device_scroll_ == 0);
+
+    // End / Home jump to max_scroll and 0
+    app.handle_key(KEY_END);
+    assert(app.device_scroll_ == 5);
+    app.handle_key(KEY_HOME);
+    assert(app.device_scroll_ == 0);
+
+    // Non-positive visible height: scroll_list is a no-op and KEY_END clamps to 0
+    app.dev_height_ = 2;  // visible = 2 - 2 - 1 = -1
+    app.device_scroll_ = 3;
+    app.handle_key(KEY_DOWN);
+    assert(app.device_scroll_ == 3);
+    app.handle_key(KEY_END);
+    assert(app.device_scroll_ == 0);
+
+    std::cout << "test_handle_key_device_navigation_and_paging passed" << std::endl;
+}
+
+static void test_handle_key_horizontal_scroll()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    // Procs focus: Left decrements by 8, Right increments by 8 and clamps at 0
+    assert(app.h_scroll_ == 0);
+    app.handle_key(KEY_LEFT);
+    assert(app.h_scroll_ == -8);
+    app.handle_key(KEY_LEFT);
+    assert(app.h_scroll_ == -16);
+    app.handle_key(KEY_RIGHT);
+    assert(app.h_scroll_ == -8);
+    app.handle_key(KEY_RIGHT);
+    assert(app.h_scroll_ == 0);
+    app.handle_key(KEY_RIGHT);
+    assert(app.h_scroll_ == 0);
+
+    // Left clamps at -(1 << 16)
+    app.h_scroll_ = -(1 << 16) + 4;
+    app.handle_key(KEY_LEFT);
+    assert(app.h_scroll_ == -(1 << 16));
+
+    // Devices focus ignores Left / Right
+    app.h_scroll_ = -8;
+    app.handle_key('\t');
+    assert(app.focus_ == Focus::Devices);
+    app.handle_key(KEY_LEFT);
+    assert(app.h_scroll_ == -8);
+    app.handle_key(KEY_RIGHT);
+    assert(app.h_scroll_ == -8);
+
+    std::cout << "test_handle_key_horizontal_scroll passed" << std::endl;
+}
+
+static void test_handle_key_sort_cycle_and_reverse()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    // Default: OPS descending (200:3, 300:2, 100:1)
+    assert(app.sort_col_ == SortColumn::Ops);
+    assert(app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 200);
+
+    // '/' reverses sort direction to ascending (100:1, 300:2, 200:3)
+    app.handle_key('/');
+    assert(!app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 100);
+
+    // 's' / 'S' cycle Ops -> Mem -> Cpu -> Ops and reset descending
+    app.handle_key('s');
+    assert(app.sort_col_ == SortColumn::Mem);
+    assert(app.sort_desc_);
+
+    app.handle_key('S');
+    assert(app.sort_col_ == SortColumn::Cpu);
+    assert(app.sort_desc_);
+
+    app.handle_key('s');
+    assert(app.sort_col_ == SortColumn::Ops);
+    assert(app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 200);
+
+    // Reverse back and forth
+    app.handle_key('/');
+    assert(!app.sort_desc_);
+    app.handle_key('/');
+    assert(app.sort_desc_);
+
+    std::cout << "test_handle_key_sort_cycle_and_reverse passed" << std::endl;
+}
+
+static void test_handle_key_detail_page_and_interception()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    // Enter does not open Detail when Devices panel is focused
+    app.handle_key('\t');
+    assert(app.focus_ == Focus::Devices);
+    app.handle_key('\n');
+    assert(app.page_ == Page::Main);
+    app.handle_key('\t');
+    assert(app.focus_ == Focus::Procs);
+
+    // Move to second row (pid 300) and open Detail with '\n'
+    app.handle_key('j');
+    unsigned int target_pid = app.proc_rows_[1].pid;
+    app.handle_key('\n');
+    assert(app.page_ == Page::Detail);
+    assert(app.detail_pid_ == target_pid);
+
+    // Other keys are intercepted while on Detail page
+    int ignored_keys[] = {'q', 'Q', 'h', '?', '\t', 'j', 'k', 's', 'S', '/', KEY_LEFT};
+    for (int key : ignored_keys) {
+        app.handle_key(key);
+        assert(app.page_ == Page::Detail);
+        assert(app.running_.load());
+        assert(app.focus_ == Focus::Procs);
+        assert(app.sort_col_ == SortColumn::Ops);
+        assert(app.sort_desc_);
+        assert(app.proc_cursor_ == 1);
+    }
+
+    // Esc, '\n', '\r', and KEY_ENTER each close Detail back to Main
+    app.handle_key(27);
+    assert(app.page_ == Page::Main);
+    assert(app.running_.load());
+
+    app.handle_key('\r');
+    assert(app.page_ == Page::Detail);
+    app.handle_key('\n');
+    assert(app.page_ == Page::Main);
+
+    app.handle_key(KEY_ENTER);
+    assert(app.page_ == Page::Detail);
+    app.handle_key('\r');
+    assert(app.page_ == Page::Main);
+
+    app.handle_key('\n');
+    assert(app.page_ == Page::Detail);
+    app.handle_key(KEY_ENTER);
+    assert(app.page_ == Page::Main);
+
+    // Enter on empty process list does not open Detail
+    TuiApp empty_app(stats, opts);
+    empty_app.proc_rows_.clear();
+    empty_app.handle_key('\n');
+    assert(empty_app.page_ == Page::Main);
+
+    std::cout << "test_handle_key_detail_page_and_interception passed" << std::endl;
+}
+
 int main()
 {
     test_constructor_should_clamp_refresh_ms();
@@ -391,6 +785,14 @@ int main()
     test_read_proc_usage_should_sample_self();
     test_read_proc_usage_should_fail_for_missing_pid();
     test_clamp_cursors_should_bound_cursor_and_scroll();
+    test_handle_key_quit_and_escape();
+    test_handle_key_help_page_and_interception();
+    test_handle_key_tab_switches_focus();
+    test_handle_key_proc_navigation_and_paging();
+    test_handle_key_device_navigation_and_paging();
+    test_handle_key_horizontal_scroll();
+    test_handle_key_sort_cycle_and_reverse();
+    test_handle_key_detail_page_and_interception();
     std::cout << "All TuiApp unit tests passed" << std::endl;
     return 0;
 }
