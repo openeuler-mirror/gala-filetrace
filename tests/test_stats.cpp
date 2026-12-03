@@ -661,6 +661,74 @@ static void test_snapshot_copy_on_write()
     std::cout << "test_snapshot_copy_on_write passed" << std::endl;
 }
 
+static void test_per_file_budget_trim_copy_on_write()
+{
+    // Fill the global per-file budget exactly without triggering a trim:
+    // kProcs * MAX_PER_FILE_ENTRIES == MAX_TOTAL_PER_FILE_ENTRIES.
+    TraceStats stats({"/etc/hosts"});
+    static_assert(MAX_TOTAL_PER_FILE_ENTRIES % MAX_PER_FILE_ENTRIES == 0,
+                  "budget must be an exact multiple of per-process cap");
+    const unsigned int kProcs = MAX_TOTAL_PER_FILE_ENTRIES / MAX_PER_FILE_ENTRIES;
+
+    for (unsigned int pid = 1; pid <= kProcs; pid++) {
+        struct event ev = make_event(pid, "walker", "hosts", SYS_write);
+        for (size_t i = 0; i < MAX_PER_FILE_ENTRIES; i++) {
+            std::string p = "/cow/" + std::to_string(pid) + "/" + std::to_string(i);
+            stats.on_event(ev, p);
+            // Make the first half hotter so trim_cold_files drops the colder half.
+            if (i < MAX_PER_FILE_ENTRIES / 2) {
+                stats.on_event(ev, p);
+            }
+        }
+    }
+
+    // Hold a published snapshot externally so every process's per_file table
+    // has use_count() > 1 when enforce_per_file_budget() trims it.
+    StatsSnapshot snap_before = stats.snapshot();
+    assert(snap_before.procs.size() == kProcs);
+    assert(snap_before.procs[0].pid == 1);
+    assert(snap_before.procs[0].per_file->size() == MAX_PER_FILE_ENTRIES);
+    assert(snap_before.procs.back().pid == kProcs);
+    assert(snap_before.procs.back().per_file->size() == MAX_PER_FILE_ENTRIES);
+    const std::map<std::string, uint64_t> expected_pid1 = *snap_before.procs[0].per_file;
+
+    // One event from a new process pushes per_file_entries_ past
+    // MAX_TOTAL_PER_FILE_ENTRIES, trimming the oldest processes (starting at
+    // pid 1) via trim_table()'s COW clone branch.
+    struct event trigger = make_event(kProcs + 1, "trigger", "hosts", SYS_write);
+    stats.on_event(trigger, "/cow/trigger/0");
+
+    // The held snapshot must stay completely intact (no in-place mutation).
+    assert(snap_before.procs[0].per_file->size() == MAX_PER_FILE_ENTRIES);
+    assert(*snap_before.procs[0].per_file == expected_pid1);
+
+    // The new snapshot reflects the trimmed budget: pid 1 was cloned and
+    // halved (keeping its hotter paths), while the newest untouched process
+    // still shares its original table.
+    StatsSnapshot snap_after = stats.snapshot();
+    assert(snap_after.procs.size() == kProcs + 1);
+    assert(snap_after.procs[0].pid == 1);
+    assert(snap_after.procs[0].per_file != snap_before.procs[0].per_file);
+    assert(snap_after.procs[0].per_file->size() == MAX_PER_FILE_ENTRIES / 2);
+    for (size_t i = 0; i < MAX_PER_FILE_ENTRIES / 2; i++) {
+        std::string hot = "/cow/1/" + std::to_string(i);
+        assert(snap_after.procs[0].per_file->count(hot) == 1);
+        assert(snap_after.procs[0].per_file->at(hot) == 2);
+    }
+
+    assert(snap_after.procs[kProcs - 1].pid == kProcs);
+    assert(snap_after.procs[kProcs - 1].per_file == snap_before.procs[kProcs - 1].per_file);
+    assert(snap_after.procs[kProcs - 1].per_file->size() == MAX_PER_FILE_ENTRIES);
+
+    size_t total = 0;
+    for (const auto &p : snap_after.procs) {
+        total += p.per_file->size();
+    }
+    assert(total <= MAX_TOTAL_PER_FILE_ENTRIES);
+    std::cout << "test_per_file_budget_trim_copy_on_write passed (" << total
+              << " entries)" << std::endl;
+}
+
 static void test_config_saturation_reports_ignored()
 {
     // The ctor caps its seeding at MAX_DEVICE_ENTRIES. Silently dropping the
@@ -807,6 +875,7 @@ int main()
     test_per_file_global_budget();
     test_per_file_budget_with_protected_entries();
     test_snapshot_copy_on_write();
+    test_per_file_budget_trim_copy_on_write();
     test_table_eviction();
     test_devices_cap_under_config_saturation();
     test_device_eviction_prefers_unconfigured_when_config_saturates();
