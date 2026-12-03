@@ -495,6 +495,210 @@ static void test_read_proc_usage_should_fail_for_missing_pid()
     std::cout << "test_read_proc_usage_should_fail_for_missing_pid passed" << std::endl;
 }
 
+static void burn_cpu_until_tick_advances(TuiApp &app, unsigned int pid,
+                                         unsigned long long start_ticks)
+{
+    auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    volatile unsigned long long sink = 0;
+    while (std::chrono::steady_clock::now() < deadline) {
+        for (int i = 0; i < 100000; i++) {
+            sink += (unsigned long long)(i * 3 + 1);
+        }
+        unsigned long long utime = 0, stime = 0;
+        ProcUsage probe;
+        if (app.read_proc_usage(pid, TEST_TOTAL_MEM_KB,
+                                &utime, &stime, 100.0, false, &probe) &&
+            utime + stime > start_ticks) {
+            break;
+        }
+    }
+    (void)sink;
+}
+
+static void test_read_proc_usage_should_compute_cpu_delta_and_clamp_bounds()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    opts.refresh_ms = 1000;
+    TuiApp app(stats, opts);
+    unsigned int self_pid = getpid();
+
+    unsigned long long utime = 0, stime = 0;
+    ProcUsage out;
+    bool got = app.read_proc_usage(self_pid, TEST_TOTAL_MEM_KB,
+                                   &utime, &stime, 100.0, false, &out);
+    assert(got);
+    assert(out.cpu == 0.0);
+
+    // Ensure at least one jiffy has accumulated so a controlled baseline
+    // strictly below the current ticks yields a deterministic positive delta.
+    if (utime + stime == 0) {
+        burn_cpu_until_tick_advances(app, self_pid, 0);
+        got = app.read_proc_usage(self_pid, TEST_TOTAL_MEM_KB,
+                                  &utime, &stime, 100.0, false, &out);
+        assert(got);
+    }
+    assert(utime + stime > 0);
+
+    unsigned long long prev_utime = utime > 0 ? utime - 1 : 0;
+    unsigned long long prev_stime = utime > 0 ? stime : (stime > 0 ? stime - 1 : 0);
+    unsigned long long cur_utime = prev_utime;
+    unsigned long long cur_stime = prev_stime;
+    got = app.read_proc_usage(self_pid, TEST_TOTAL_MEM_KB,
+                              &cur_utime, &cur_stime, 100.0, true, &out);
+    assert(got);
+    unsigned long long dt = (cur_utime - prev_utime) + (cur_stime - prev_stime);
+    assert(dt >= 1);
+    double expected_cpu = 100.0 * (double)dt / 100.0 *
+                          (1000.0 / (double)app.refresh_ms());
+    if (expected_cpu > 999.0) {
+        expected_cpu = 999.0;
+    }
+    assert(std::fabs(out.cpu - expected_cpu) < 1e-6);
+    assert(out.cpu > 0.0);
+
+    // PID reuse / backwards ticks must clamp to 0 instead of underflowing.
+    unsigned long long future_utime = cur_utime + 10000;
+    unsigned long long future_stime = cur_stime + 10000;
+    got = app.read_proc_usage(self_pid, TEST_TOTAL_MEM_KB,
+                              &future_utime, &future_stime, 100.0, true, &out);
+    assert(got);
+    assert(out.cpu == 0.0);
+    assert(future_utime < cur_utime + 10000);
+
+    // Extremely small hz pushes the computed rate past the 999% ceiling.
+    unsigned long long zero_utime = 0, zero_stime = 0;
+    got = app.read_proc_usage(self_pid, TEST_TOTAL_MEM_KB,
+                              &zero_utime, &zero_stime, 0.0001, true, &out);
+    assert(got);
+    assert(out.cpu == 999.0);
+
+    // Failed reads must leave the caller's previous counters untouched.
+    unsigned long long saved_utime = 123, saved_stime = 456;
+    got = app.read_proc_usage(999999, TEST_TOTAL_MEM_KB,
+                              &saved_utime, &saved_stime, 100.0, true, &out);
+    assert(!got);
+    assert(saved_utime == 123 && saved_stime == 456);
+    std::cout << "test_read_proc_usage_should_compute_cpu_delta_and_clamp_bounds passed" << std::endl;
+}
+
+static void test_sample_proc_usage_should_compute_cpu_delta_on_consecutive_samples()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    opts.refresh_ms = 1000;
+    TuiApp app(stats, opts);
+    unsigned int self_pid = getpid();
+
+    // Flush sample_proc_usage()'s static cur map so the next call has no
+    // prev entry for self_pid regardless of earlier tests.
+    app.proc_rows_.clear();
+    app.sample_proc_usage();
+
+    ProcStat self_row;
+    self_row.pid = self_pid;
+    app.proc_rows_ = {self_row};
+
+    // First sample: no prev baseline yet, so %CPU must be 0.
+    app.sample_proc_usage();
+    assert(app.usage_.count(self_pid) == 1);
+    assert(app.usage_[self_pid].cpu == 0.0);
+    assert(app.usage_[self_pid].mem >= 0.0 && app.usage_[self_pid].mem <= 100.0);
+
+    unsigned long long base_utime = 0, base_stime = 0;
+    ProcUsage probe;
+    bool got = app.read_proc_usage(self_pid, TEST_TOTAL_MEM_KB,
+                                   &base_utime, &base_stime, 100.0, false, &probe);
+    assert(got);
+    burn_cpu_until_tick_advances(app, self_pid, base_utime + base_stime);
+
+    // Second consecutive sample: hits prev and computes positive %CPU delta.
+    app.sample_proc_usage();
+    assert(app.usage_.count(self_pid) == 1);
+    ProcUsage second = app.usage_of(self_pid);
+    assert(std::isfinite(second.cpu) && second.cpu > 0.0 && second.cpu <= 999.0);
+    assert(std::isfinite(second.mem) && second.mem >= 0.0 && second.mem <= 100.0);
+    std::cout << "test_sample_proc_usage_should_compute_cpu_delta_on_consecutive_samples passed" << std::endl;
+}
+
+static void test_sample_proc_usage_should_prune_exited_pids()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    unsigned int self_pid = getpid();
+    const unsigned int ghost_pid = 0x70000001u;
+    const unsigned int gone_pid = 0x70000002u;
+
+    ProcStat self_row;
+    self_row.pid = self_pid;
+    ProcStat ghost_row;
+    ghost_row.pid = ghost_pid;
+
+    app.usage_[ghost_pid] = {12.5, 1.5};
+    app.usage_[gone_pid] = {5.0, 0.5};
+    app.proc_rows_ = {self_row, ghost_row};
+
+    // gone_pid is no longer in proc_rows_ and must be erased; ghost_pid is
+    // still in proc_rows_ so its cached entry survives a failed /proc read.
+    app.sample_proc_usage();
+    assert(app.usage_.count(self_pid) == 1);
+    assert(app.usage_.count(ghost_pid) == 1);
+    assert(app.usage_.count(gone_pid) == 0);
+
+    // Once ghost_pid leaves proc_rows_, its usage_ entry must be pruned.
+    app.proc_rows_ = {self_row};
+    app.sample_proc_usage();
+    assert(app.usage_.count(self_pid) == 1);
+    assert(app.usage_.count(ghost_pid) == 0);
+
+    // An empty proc_rows_ table clears usage_ completely.
+    app.proc_rows_.clear();
+    app.sample_proc_usage();
+    assert(app.usage_.empty());
+    std::cout << "test_sample_proc_usage_should_prune_exited_pids passed" << std::endl;
+}
+
+static void test_sample_proc_usage_should_evict_when_exceeding_capacity()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+
+    // Use synthetic PIDs well above Linux PID_MAX_LIMIT so they never collide
+    // with live processes; keeping them in proc_rows_ ensures the exited-PID
+    // pass retains all of them and exercises the MAX_USAGE_ENTRIES cap trim.
+    const unsigned int base_pid = 0x70000000u;
+    const size_t extra = 5;
+    const size_t total = MAX_USAGE_ENTRIES + extra;
+
+    app.proc_rows_.reserve(total);
+    for (size_t i = 0; i < total; i++) {
+        unsigned int pid = base_pid + (unsigned int)i;
+        ProcStat row;
+        row.pid = pid;
+        app.proc_rows_.push_back(row);
+        app.usage_[pid] = {1.0, 1.0};
+    }
+    assert(app.usage_.size() == total);
+
+    app.sample_proc_usage();
+
+    assert(app.usage_.size() == MAX_USAGE_ENTRIES);
+    for (size_t i = 0; i < extra; i++) {
+        assert(app.usage_.find(base_pid + (unsigned int)i) == app.usage_.end());
+    }
+    for (size_t i = extra; i < total; i++) {
+        assert(app.usage_.find(base_pid + (unsigned int)i) != app.usage_.end());
+    }
+
+    // Leave sample_proc_usage()'s static cur/prev maps empty after the cap test.
+    app.proc_rows_.clear();
+    app.sample_proc_usage();
+    app.sample_proc_usage();
+    std::cout << "test_sample_proc_usage_should_evict_when_exceeding_capacity passed" << std::endl;
+}
+
 static void test_clamp_cursors_should_bound_cursor_and_scroll()
 {
     TraceStats &stats = *make_stats_with_procs();
@@ -922,6 +1126,10 @@ int main()
     test_cycle_sort_should_walk_columns();
     test_read_proc_usage_should_sample_self();
     test_read_proc_usage_should_fail_for_missing_pid();
+    test_read_proc_usage_should_compute_cpu_delta_and_clamp_bounds();
+    test_sample_proc_usage_should_compute_cpu_delta_on_consecutive_samples();
+    test_sample_proc_usage_should_prune_exited_pids();
+    test_sample_proc_usage_should_evict_when_exceeding_capacity();
     test_clamp_cursors_should_bound_cursor_and_scroll();
     test_handle_key_quit_and_escape();
     test_handle_key_help_page_and_interception();
