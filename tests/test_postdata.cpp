@@ -2,14 +2,19 @@
 // otherwise these tests would pass while checking nothing.
 #undef NDEBUG
 #include <algorithm>
+#include <arpa/inet.h>
 #include <cassert>
+#include <chrono>
 #include <fstream>
 #include <iostream>
+#include <netinet/in.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
+#include <thread>
 #include <unistd.h>
 #include <nlohmann/json.hpp>
 #include "post.hpp"
@@ -1675,6 +1680,256 @@ int main()
         }
 
         std::cout << "  PASS: exporter_start unit tests" << std::endl;
+    }
+
+    // start_http_server: GET/POST /filetrace, GET /monitor_file_status
+    // (empty 204, populated 200, valid/invalid/out-of-range count fallback),
+    // and route omission when cache_data == false.
+    {
+        auto allocate_free_port = []() -> int {
+            int fd = socket(AF_INET, SOCK_STREAM, 0);
+            assert(fd >= 0);
+            int opt = 1;
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+            struct sockaddr_in addr{};
+            addr.sin_family = AF_INET;
+            addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            addr.sin_port = 0;
+            assert(bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0);
+            socklen_t len = sizeof(addr);
+            assert(getsockname(fd, reinterpret_cast<struct sockaddr *>(&addr), &len) == 0);
+            int port = ntohs(addr.sin_port);
+            close(fd);
+            assert(port > 0);
+            return port;
+        };
+
+        auto wait_for_server = [](PostData &pd) -> bool {
+            for (int i = 0; i < 600; ++i) {
+                if (pd.is_http_server_running()) {
+                    return true;
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            return false;
+        };
+
+        auto clear_events = [](PostData &pd) {
+            std::lock_guard<std::mutex> lk(pd.event_queue_mutex);
+            while (!pd.event_queue.empty()) {
+                pd.event_queue.pop();
+            }
+        };
+
+        auto push_dummy_events = [](PostData &pd, int n, int start_id) {
+            std::lock_guard<std::mutex> lk(pd.event_queue_mutex);
+            for (int i = 0; i < n; ++i) {
+                pd.event_queue.push(json{{"id", start_id + i}, {"file", "/etc/hosts"}});
+            }
+        };
+
+        // Case 1: cache_data == true exposes /filetrace and /monitor_file_status
+        {
+            const std::string cfg_path =
+                "/tmp/gala_test_http_server_" + std::to_string(getpid()) + ".json";
+            {
+                std::ofstream out(cfg_path, std::ios::trunc);
+                assert(out.is_open());
+                out << R"({"config_list":["/etc/hosts"]})" << "\n";
+            }
+
+            PostData srv;
+            srv.config_json = cfg_path;
+            srv.config_json_obj = {{"config_list", json::array({"/etc/hosts"})}};
+            srv.conf_list = {"/etc/hosts"};
+            srv.server = "127.0.0.1";
+            srv.port = allocate_free_port();
+            srv.cache_data = true;
+            srv.max_event_queue_size = 15;
+            srv.max_dir_level = 4;
+
+            std::thread srv_thread(&PostData::start_http_server, &srv);
+            assert(wait_for_server(srv));
+
+            httplib::Client cli("127.0.0.1", srv.port);
+            cli.set_connection_timeout(3, 0);
+            cli.set_read_timeout(3, 0);
+
+            // GET /filetrace returns initial conf_list
+            {
+                auto res = cli.Get("/filetrace");
+                assert(res && res->status == 200);
+                json body = json::parse(res->body);
+                assert(body["status"] == "ok");
+                assert(body["conf_list"] == json::array({"/etc/hosts"}));
+            }
+
+            // POST /filetrace adds and removes config, and rejects invalid requests
+            {
+                auto add_res = cli.Post(
+                    "/filetrace",
+                    R"({"conf":"/var/log/app.conf","action":"add"})",
+                    "application/json");
+                assert(add_res && add_res->status == 200);
+
+                auto get_after_add = cli.Get("/filetrace");
+                assert(get_after_add && get_after_add->status == 200);
+                json body = json::parse(get_after_add->body);
+                assert(body["conf_list"] == json::array({"/etc/hosts", "/var/log/app.conf"}));
+
+                // Verify persistence to config_json
+                std::ifstream persisted(cfg_path);
+                assert(persisted.is_open());
+                json disk_cfg = json::parse(persisted);
+                assert(disk_cfg["config_list"] == json::array({"/etc/hosts", "/var/log/app.conf"}));
+
+                auto rm_res = cli.Post(
+                    "/filetrace",
+                    R"({"conf":"/var/log/app.conf","action":"remove"})",
+                    "application/json");
+                assert(rm_res && rm_res->status == 200);
+
+                auto get_after_rm = cli.Get("/filetrace");
+                assert(get_after_rm && get_after_rm->status == 200);
+                assert(json::parse(get_after_rm->body)["conf_list"] == json::array({"/etc/hosts"}));
+
+                auto bad_res = cli.Post("/filetrace", "not-json", "application/json");
+                assert(bad_res && bad_res->status == 400);
+            }
+
+            // GET /monitor_file_status on empty queue returns 204
+            {
+                auto res = cli.Get("/monitor_file_status");
+                assert(res && res->status == 204);
+            }
+
+            // GET /monitor_file_status default count (omitted and empty) -> 10
+            {
+                push_dummy_events(srv, 12, 0);
+                auto res = cli.Get("/monitor_file_status");
+                assert(res && res->status == 200);
+                json body = json::parse(res->body);
+                assert(body["status"] == "ok");
+                assert(body["count"] == 10);
+                assert(body["events"].size() == 10);
+                assert(body["events"][0]["id"] == 0);
+                assert(body["events"][9]["id"] == 9);
+
+                auto res_empty_param = cli.Get("/monitor_file_status?count=");
+                assert(res_empty_param && res_empty_param->status == 200);
+                json body2 = json::parse(res_empty_param->body);
+                assert(body2["status"] == "ok");
+                assert(body2["count"] == 2);
+                assert(body2["events"].size() == 2);
+                assert(body2["events"][0]["id"] == 10);
+                assert(body2["events"][1]["id"] == 11);
+
+                auto res_now_empty = cli.Get("/monitor_file_status");
+                assert(res_now_empty && res_now_empty->status == 204);
+            }
+
+            // GET /monitor_file_status valid count (normal and == max_event_queue_size)
+            {
+                push_dummy_events(srv, 15, 100);
+                auto res = cli.Get("/monitor_file_status?count=3");
+                assert(res && res->status == 200);
+                json body = json::parse(res->body);
+                assert(body["status"] == "ok");
+                assert(body["count"] == 3);
+                assert(body["events"].size() == 3);
+                assert(body["events"][0]["id"] == 100);
+                assert(body["events"][2]["id"] == 102);
+
+                clear_events(srv);
+                push_dummy_events(srv, 15, 200);
+                auto res_max = cli.Get("/monitor_file_status?count=15");
+                assert(res_max && res_max->status == 200);
+                json body_max = json::parse(res_max->body);
+                assert(body_max["status"] == "ok");
+                assert(body_max["count"] == 15);
+                assert(body_max["events"].size() == 15);
+                assert(body_max["events"][0]["id"] == 200);
+                assert(body_max["events"][14]["id"] == 214);
+            }
+
+            // GET /monitor_file_status non-numeric / overflow count falls back to 10
+            {
+                clear_events(srv);
+                push_dummy_events(srv, 12, 300);
+                auto res_alpha = cli.Get("/monitor_file_status?count=abc");
+                assert(res_alpha && res_alpha->status == 200);
+                json body_alpha = json::parse(res_alpha->body);
+                assert(body_alpha["count"] == 10);
+                assert(body_alpha["events"].size() == 10);
+                assert(body_alpha["events"][0]["id"] == 300);
+
+                clear_events(srv);
+                push_dummy_events(srv, 12, 400);
+                auto res_overflow = cli.Get("/monitor_file_status?count=99999999999999999999");
+                assert(res_overflow && res_overflow->status == 200);
+                json body_overflow = json::parse(res_overflow->body);
+                assert(body_overflow["count"] == 10);
+                assert(body_overflow["events"].size() == 10);
+                assert(body_overflow["events"][0]["id"] == 400);
+            }
+
+            // GET /monitor_file_status out-of-bounds count (<= 0 or > max_event_queue_size) falls back to 10
+            {
+                clear_events(srv);
+                push_dummy_events(srv, 12, 500);
+                auto res_zero = cli.Get("/monitor_file_status?count=0");
+                assert(res_zero && res_zero->status == 200);
+                assert(json::parse(res_zero->body)["count"] == 10);
+
+                clear_events(srv);
+                push_dummy_events(srv, 12, 600);
+                auto res_neg = cli.Get("/monitor_file_status?count=-5");
+                assert(res_neg && res_neg->status == 200);
+                assert(json::parse(res_neg->body)["count"] == 10);
+
+                clear_events(srv);
+                push_dummy_events(srv, 12, 700);
+                auto res_over = cli.Get("/monitor_file_status?count=16");
+                assert(res_over && res_over->status == 200);
+                assert(json::parse(res_over->body)["count"] == 10);
+            }
+
+            srv.stop_http_server();
+            srv_thread.join();
+            assert(!srv.is_http_server_running());
+            unlink(cfg_path.c_str());
+        }
+
+        // Case 2: cache_data == false does not expose /monitor_file_status
+        {
+            PostData srv_nocache;
+            srv_nocache.conf_list = {"/etc/passwd"};
+            srv_nocache.server = "127.0.0.1";
+            srv_nocache.port = allocate_free_port();
+            srv_nocache.cache_data = false;
+            srv_nocache.max_event_queue_size = 15;
+            push_dummy_events(srv_nocache, 2, 900);
+
+            std::thread srv_thread(&PostData::start_http_server, &srv_nocache);
+            assert(wait_for_server(srv_nocache));
+
+            httplib::Client cli("127.0.0.1", srv_nocache.port);
+            cli.set_connection_timeout(3, 0);
+            cli.set_read_timeout(3, 0);
+
+            auto res_cfg = cli.Get("/filetrace");
+            assert(res_cfg && res_cfg->status == 200);
+            assert(json::parse(res_cfg->body)["conf_list"] == json::array({"/etc/passwd"}));
+
+            auto res_status = cli.Get("/monitor_file_status");
+            assert(res_status && res_status->status == 404);
+
+            srv_nocache.stop_http_server();
+            srv_thread.join();
+            assert(!srv_nocache.is_http_server_running());
+        }
+
+        std::cout << "  PASS: start_http_server unit tests" << std::endl;
     }
 
     // filetrace.cpp tests (see test_filetrace.cpp)

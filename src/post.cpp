@@ -1223,6 +1223,21 @@ void PostData::handle_update_config_request(const std::string &body, httplib::Re
     }
 }
 
+void PostData::stop_http_server()
+{
+    std::lock_guard<std::mutex> lk(http_server_mutex);
+    http_server_stop_requested.store(true);
+    if (http_server != nullptr) {
+        http_server->stop();
+    }
+}
+
+bool PostData::is_http_server_running()
+{
+    std::lock_guard<std::mutex> lk(http_server_mutex);
+    return http_server != nullptr && http_server->is_running();
+}
+
 void PostData::start_http_server()
 {
     LOG_INFO("Starting HTTP Server.");
@@ -1273,6 +1288,22 @@ void PostData::start_http_server()
             res.set_content(response.dump(2), "application/json");
         });
     }
+    {
+        std::lock_guard<std::mutex> lk(http_server_mutex);
+        if (http_server_stop_requested.load()) {
+            return;
+        }
+        http_server = &svr;
+    }
+    struct HttpServerGuard {
+        std::mutex &mtx;
+        httplib::Server *&ptr;
+        ~HttpServerGuard() {
+            std::lock_guard<std::mutex> lk(mtx);
+            ptr = nullptr;
+        }
+    } guard{http_server_mutex, http_server};
+
     LOG_INFO("Starting HTTP server at " + server + ":" + std::to_string(port));
     svr.listen(this->server.c_str(), this->port);
 }
