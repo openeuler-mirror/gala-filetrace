@@ -1,7 +1,9 @@
 #include <cassert>
 #include <cctype>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <iterator>
 #include <sstream>
@@ -649,6 +651,214 @@ static void test_multithreaded_concurrent_writes_and_rotation()
     std::cout << "  PASS: multi-threaded concurrent writes and rotation safety" << std::endl;
 }
 
+static void test_dangling_symlink_dir_component_rejected()
+{
+    const std::string base = "/tmp/gala_ft_dangling_dir_" + std::to_string(getpid());
+    const std::string missing_target = base + "/missing_target";
+    const std::string dangling_link = base + "/dangling_link";
+    std::filesystem::remove_all(base);
+    std::filesystem::create_directories(base);
+    CHECK(symlink(missing_target.c_str(), dangling_link.c_str()) == 0);
+
+    // Both direct-parent and intermediate dangling symlink directory components
+    // must be rejected by create_log_directories() (EEXIST + stat() != 0).
+    const std::string paths[] = {
+        dangling_link + "/run.log",
+        dangling_link + "/sub/run.log",
+    };
+    for (const auto &logpath : paths) {
+        std::string init_err;
+        {
+            CerrCapture cap;
+            Logger::init(logpath, "info", 0);
+            init_err = cap.str();
+        }
+        CHECK(init_err.find("log dir component is not a directory") != std::string::npos);
+        CHECK(init_err.find("failed to prepare log directory") != std::string::npos);
+        CHECK(init_err.find("failed to open log file") != std::string::npos);
+        CHECK(!std::filesystem::exists(missing_target));
+        struct stat st{};
+        CHECK(lstat(dangling_link.c_str(), &st) == 0);
+        CHECK(S_ISLNK(st.st_mode));
+
+        std::string fallback_err;
+        int line_no = 0;
+        {
+            CerrCapture cap;
+            LOG_INFO("dangling symlink fallback"); line_no = __LINE__;
+            fallback_err = cap.str();
+        }
+        auto lines = split_lines(fallback_err);
+        CHECK(lines.size() == 1);
+        verify_log_line(lines[0], "INFO", "test_logger.cpp", line_no, "dangling symlink fallback");
+    }
+
+    std::filesystem::remove_all(base);
+    std::cout << "  PASS: dangling symlink directory component rejected" << std::endl;
+}
+
+static void test_relative_multilevel_dir_creation()
+{
+    struct ScopedCwd {
+        std::filesystem::path old_cwd;
+        explicit ScopedCwd(const std::filesystem::path &target)
+            : old_cwd(std::filesystem::current_path())
+        {
+            std::filesystem::current_path(target);
+        }
+        ~ScopedCwd()
+        {
+            std::error_code ec;
+            std::filesystem::current_path(old_cwd, ec);
+        }
+    };
+
+    const std::string root = "/tmp/gala_ft_rel_cwd_" + std::to_string(getpid());
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directories(root);
+
+    {
+        ScopedCwd guard(root);
+        const std::string rel_path = "rel_a/rel_b/rel_c/run.log";
+
+        mode_t old_umask = umask(0);
+        Logger::init(rel_path, "info", 0);
+        umask(old_umask);
+
+        const std::string dirs[] = {"rel_a", "rel_a/rel_b", "rel_a/rel_b/rel_c"};
+        for (const auto &d : dirs) {
+            struct stat st{};
+            CHECK(stat(d.c_str(), &st) == 0);
+            CHECK(S_ISDIR(st.st_mode));
+            CHECK((st.st_mode & S_IWOTH) == 0);
+        }
+
+        struct stat file_st{};
+        CHECK(stat(rel_path.c_str(), &file_st) == 0);
+        CHECK(S_ISREG(file_st.st_mode));
+        CHECK((file_st.st_mode & S_IWOTH) == 0);
+
+        LOG_INFO("relative multilevel dir line"); int line_no = __LINE__;
+        auto lines = split_lines(read_file(rel_path));
+        CHECK(lines.size() == 1);
+        verify_log_line(lines[0], "INFO", "test_logger.cpp", line_no, "relative multilevel dir line");
+    }
+
+    std::filesystem::remove_all(root);
+    std::cout << "  PASS: relative multi-level directory creation" << std::endl;
+}
+
+static std::string format_rotation_timestamp(time_t t)
+{
+    struct tm tm_info{};
+    localtime_r(&t, &tm_info);
+    std::ostringstream oss;
+    oss << std::put_time(&tm_info, "%Y%m%d_%H%M%S");
+    return oss.str();
+}
+
+static void write_sentinel_file(const std::string &path, const std::string &content)
+{
+    std::ofstream ofs(path);
+    CHECK(ofs.good());
+    ofs << content;
+    ofs.close();
+    CHECK(ofs.good());
+}
+
+static void test_rotation_backup_name_collision()
+{
+    const std::string dir = "/tmp/gala_ft_rot_collision_" + std::to_string(getpid());
+    std::filesystem::remove_all(dir);
+    std::filesystem::create_directories(dir);
+
+    // Probe the current static rotation_seq inside rotate_log_file() by
+    // triggering one deterministic rotation in an isolated directory.
+    const std::string probe_path = dir + "/probe.log";
+    Logger::init(probe_path, "info", 10);
+    LOG_INFO("probe_first_line_padding");
+    LOG_INFO("probe_second_line_triggers_rotation");
+
+    std::string probe_backup;
+    for (const auto &entry : std::filesystem::directory_iterator(dir)) {
+        const std::string fname = entry.path().filename().string();
+        if (fname.rfind("probe.log.", 0) == 0) {
+            CHECK(probe_backup.empty());
+            probe_backup = fname;
+        }
+    }
+    CHECK(!probe_backup.empty());
+    size_t last_underscore = probe_backup.rfind('_');
+    CHECK(last_underscore != std::string::npos);
+    const unsigned long current_seq = std::stoul(probe_backup.substr(last_underscore + 1));
+
+    // Case 1: colliding candidate "<path>.<ts>_<seq>" already exists ->
+    // rotate_log_file() must append "_1" and leave the existing backup intact.
+    const std::string log_path = dir + "/collide.log";
+    Logger::init(log_path, "info", 10);
+    LOG_INFO("before_collision_1_payload");
+
+    const unsigned long seq1 = current_seq + 1;
+    const time_t t0 = std::time(nullptr);
+    std::vector<std::string> candidates1;
+    for (int dt = 0; dt <= 2; ++dt) {
+        std::string cand = log_path + "." + format_rotation_timestamp(t0 + dt) + "_" + std::to_string(seq1);
+        write_sentinel_file(cand, "sentinel_backup_base");
+        candidates1.push_back(cand);
+    }
+
+    LOG_INFO("after_collision_1_active");
+
+    size_t suffixed1_hits = 0;
+    for (const auto &cand : candidates1) {
+        CHECK(read_file(cand) == "sentinel_backup_base");
+        const std::string suffixed = cand + "_1";
+        if (std::filesystem::exists(suffixed)) {
+            ++suffixed1_hits;
+            CHECK(read_file(suffixed).find("before_collision_1_payload") != std::string::npos);
+        }
+    }
+    CHECK(suffixed1_hits == 1);
+    {
+        const std::string active = read_file(log_path);
+        CHECK(active.find("after_collision_1_active") != std::string::npos);
+        CHECK(active.find("before_collision_1_payload") == std::string::npos);
+    }
+
+    // Case 2: both candidate and candidate + "_1" exist -> must advance to "_2".
+    const unsigned long seq2 = seq1 + 1;
+    const time_t t1 = std::time(nullptr);
+    std::vector<std::string> candidates2;
+    for (int dt = 0; dt <= 2; ++dt) {
+        std::string cand = log_path + "." + format_rotation_timestamp(t1 + dt) + "_" + std::to_string(seq2);
+        write_sentinel_file(cand, "sentinel_backup_base_2");
+        write_sentinel_file(cand + "_1", "sentinel_backup_extra_1");
+        candidates2.push_back(cand);
+    }
+
+    LOG_INFO("after_collision_2_active");
+
+    size_t suffixed2_hits = 0;
+    for (const auto &cand : candidates2) {
+        CHECK(read_file(cand) == "sentinel_backup_base_2");
+        CHECK(read_file(cand + "_1") == "sentinel_backup_extra_1");
+        const std::string suffixed = cand + "_2";
+        if (std::filesystem::exists(suffixed)) {
+            ++suffixed2_hits;
+            CHECK(read_file(suffixed).find("after_collision_1_active") != std::string::npos);
+        }
+    }
+    CHECK(suffixed2_hits == 1);
+    {
+        const std::string active = read_file(log_path);
+        CHECK(active.find("after_collision_2_active") != std::string::npos);
+        CHECK(active.find("after_collision_1_active") == std::string::npos);
+    }
+
+    std::filesystem::remove_all(dir);
+    std::cout << "  PASS: log rotation backup name collision appends _1/_2 suffix" << std::endl;
+}
+
 int main()
 {
     std::cout << "Running Logger unit tests..." << std::endl;
@@ -659,8 +869,11 @@ int main()
     test_direct_methods_basename_and_format();
     test_init_creates_single_level_dir();
     test_init_no_slash_path();
+    test_dangling_symlink_dir_component_rejected();
+    test_relative_multilevel_dir_creation();
     test_open_failure_fallback_to_cerr();
     test_rotation_and_cleanup();
+    test_rotation_backup_name_collision();
     test_max_size_zero_disables_rotation();
     test_multithreaded_concurrent_writes_and_rotation();
 
