@@ -138,6 +138,22 @@ static void test_handle_mouse_blank_row_should_clear_selection()
     std::cout << "test_handle_mouse_blank_row_should_clear_selection passed" << std::endl;
 }
 
+static void setup_proc_panel_layout(TuiApp &app, int proc_top, int proc_height)
+{
+    // Matches kColumns in src/tui.cpp: PID(8), PPID(8), USER(10),
+    // %CPU(7), %MEM(7), OPS(8), COMMAND(remaining).
+    static const int kWidths[] = {8, 8, 10, 7, 7, 8, 32};
+    app.proc_top_ = proc_top;
+    app.proc_header_y_ = proc_top;
+    app.proc_height_ = proc_height;
+    int x = 0;
+    for (int i = 0; i < 7; i++) {
+        app.col_x_[i] = x;
+        app.col_w_[i] = kWidths[i];
+        x += kWidths[i];
+    }
+}
+
 static void test_sample_once_should_clamp_device_scroll()
 {
     // A single configured path: the device panel has one row. Simulate a
@@ -1107,6 +1123,198 @@ static void test_handle_key_detail_page_and_interception()
     std::cout << "test_handle_key_detail_page_and_interception passed" << std::endl;
 }
 
+static void test_handle_mouse_header_click_should_switch_and_flip_sort()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+    setup_proc_panel_layout(app, 6, 10);
+
+    // Distinct usage values so each column produces a unique row order:
+    // OPS:  200(3) > 300(2) > 100(1)
+    // %MEM: 100(30) > 300(20) > 200(10)
+    // %CPU: 300(50) > 100(25) > 200(5)
+    app.usage_[100] = {25.0, 30.0};
+    app.usage_[200] = {5.0, 10.0};
+    app.usage_[300] = {50.0, 20.0};
+
+    // Keep an active selection to verify header clicks do not clear it.
+    app.selection_active_ = true;
+    app.selected_pid_ = 200;
+
+    // Clicking active OPS header flips direction to ascending.
+    MouseEvent click;
+    click.y = app.proc_header_y_;
+    click.x = app.col_x_[5];  // OPS
+    app.handle_mouse(click);
+    assert(app.sort_col_ == SortColumn::Ops);
+    assert(!app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 100);
+    assert(app.proc_rows_[2].pid == 200);
+    assert(app.selection_active_);
+
+    // Clicking %MEM header switches to Mem descending; right-edge x also hits.
+    click.x = app.col_x_[4] + app.col_w_[4] - 1;  // %MEM
+    app.handle_mouse(click);
+    assert(app.sort_col_ == SortColumn::Mem);
+    assert(app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 100);
+    assert(app.proc_rows_[1].pid == 300);
+    assert(app.proc_rows_[2].pid == 200);
+
+    // Clicking %MEM again flips to ascending.
+    click.x = app.col_x_[4];
+    app.handle_mouse(click);
+    assert(app.sort_col_ == SortColumn::Mem);
+    assert(!app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 200);
+    assert(app.proc_rows_[2].pid == 100);
+
+    // Clicking %CPU header switches to Cpu descending.
+    click.x = app.col_x_[3] + 2;  // %CPU
+    app.handle_mouse(click);
+    assert(app.sort_col_ == SortColumn::Cpu);
+    assert(app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 300);
+    assert(app.proc_rows_[1].pid == 100);
+    assert(app.proc_rows_[2].pid == 200);
+
+    // Clicking %CPU again flips to ascending.
+    app.handle_mouse(click);
+    assert(app.sort_col_ == SortColumn::Cpu);
+    assert(!app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 200);
+    assert(app.proc_rows_[2].pid == 300);
+
+    // Clicking OPS header switches back to Ops descending.
+    click.x = app.col_x_[5] + 1;  // OPS
+    app.handle_mouse(click);
+    assert(app.sort_col_ == SortColumn::Ops);
+    assert(app.sort_desc_);
+    assert(app.proc_rows_[0].pid == 200);
+    assert(app.proc_rows_[2].pid == 100);
+
+    // Non-sortable headers (PID, PPID, USER, COMMAND) and out-of-range x
+    // must leave sort state and selection unchanged.
+    const int ignored_xs[] = {
+        app.col_x_[0],      // PID
+        app.col_x_[1],      // PPID
+        app.col_x_[2],      // USER
+        app.col_x_[6],      // COMMAND
+        -1,
+        app.col_x_[6] + app.col_w_[6] + 10,
+    };
+    for (int x : ignored_xs) {
+        click.x = x;
+        app.handle_mouse(click);
+        assert(app.sort_col_ == SortColumn::Ops);
+        assert(app.sort_desc_);
+        assert(app.selection_active_);
+        assert(app.selected_pid_ == 200);
+    }
+    std::cout << "test_handle_mouse_header_click_should_switch_and_flip_sort passed" << std::endl;
+}
+
+static void test_handle_mouse_row_click_should_select_process()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+    setup_proc_panel_layout(app, 6, 8);
+
+    // Rows are ordered 200, 300, 100 by OPS desc.
+    MouseEvent click;
+    click.x = 5;
+    click.y = app.proc_top_ + 1 + 0;
+    app.handle_mouse(click);
+    assert(app.selection_active_);
+    assert(app.proc_cursor_ == 0);
+    assert(app.selected_pid_ == 200);
+
+    click.y = app.proc_top_ + 1 + 2;
+    app.handle_mouse(click);
+    assert(app.selection_active_);
+    assert(app.proc_cursor_ == 2);
+    assert(app.selected_pid_ == 100);
+
+    // Clicking with a non-zero scroll offset maps to proc_scroll_ + row.
+    app.proc_height_ = 3;  // 2 visible rows
+    app.proc_scroll_ = 1;
+    click.y = app.proc_top_ + 1 + 0;
+    app.handle_mouse(click);
+    assert(app.selection_active_);
+    assert(app.proc_cursor_ == 1);
+    assert(app.selected_pid_ == 300);
+
+    click.y = app.proc_top_ + 1 + 1;
+    app.handle_mouse(click);
+    assert(app.selection_active_);
+    assert(app.proc_cursor_ == 2);
+    assert(app.selected_pid_ == 100);
+    std::cout << "test_handle_mouse_row_click_should_select_process passed" << std::endl;
+}
+
+static void test_handle_mouse_outside_table_should_clear_selection()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+    setup_proc_panel_layout(app, 6, 5);  // header at y=6, 4 data rows y=7..10
+
+    // Click below the process panel (separator/footer) clears selection.
+    app.selection_active_ = true;
+    app.selected_pid_ = 200;
+    MouseEvent click;
+    click.x = 2;
+    click.y = app.proc_top_ + app.proc_height_;  // row == proc_height_ - 1
+    app.handle_mouse(click);
+    assert(!app.selection_active_);
+    assert(app.selected_pid_ == 0);
+
+    // Click above the process header (e.g. device panel) clears selection.
+    app.selection_active_ = true;
+    app.selected_pid_ = 300;
+    click.y = app.proc_top_ - 1;
+    app.handle_mouse(click);
+    assert(!app.selection_active_);
+    assert(app.selected_pid_ == 0);
+    std::cout << "test_handle_mouse_outside_table_should_clear_selection passed" << std::endl;
+}
+
+static void test_handle_mouse_non_main_page_should_ignore_clicks()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+    setup_proc_panel_layout(app, 6, 8);
+
+    app.selection_active_ = true;
+    app.selected_pid_ = 200;
+    app.proc_cursor_ = 0;
+
+    const Page pages[] = {Page::Help, Page::Detail};
+    for (Page p : pages) {
+        app.page_ = p;
+        // Header click (%MEM)
+        app.handle_mouse(MouseEvent{0, app.col_x_[4], app.proc_header_y_, 0, 0});
+        // Row click (row 2)
+        app.handle_mouse(MouseEvent{0, 5, app.proc_top_ + 1 + 2, 0, 0});
+        // Blank area click
+        app.handle_mouse(MouseEvent{0, 5, app.proc_top_ + app.proc_height_ + 2, 0, 0});
+
+        assert(app.sort_col_ == SortColumn::Ops);
+        assert(app.sort_desc_);
+        assert(app.selection_active_);
+        assert(app.selected_pid_ == 200);
+        assert(app.proc_cursor_ == 0);
+    }
+    std::cout << "test_handle_mouse_non_main_page_should_ignore_clicks passed" << std::endl;
+}
+
 int main()
 {
     test_constructor_should_clamp_refresh_ms();
@@ -1139,6 +1347,10 @@ int main()
     test_handle_key_horizontal_scroll();
     test_handle_key_sort_cycle_and_reverse();
     test_handle_key_detail_page_and_interception();
+    test_handle_mouse_header_click_should_switch_and_flip_sort();
+    test_handle_mouse_row_click_should_select_process();
+    test_handle_mouse_outside_table_should_clear_selection();
+    test_handle_mouse_non_main_page_should_ignore_clicks();
     std::cout << "All TuiApp unit tests passed" << std::endl;
     return 0;
 }
