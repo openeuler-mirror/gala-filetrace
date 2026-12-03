@@ -307,6 +307,140 @@ static void test_set_sort_column_and_reverse_should_reorder_rows()
     std::cout << "test_set_sort_column_and_reverse_should_reorder_rows passed" << std::endl;
 }
 
+static ProcStat make_proc_row(unsigned int pid, const char *cmd, uint64_t ops)
+{
+    ProcStat row;
+    row.pid = pid;
+    row.cmd = cmd;
+    row.ops = ops;
+    return row;
+}
+
+static void test_sort_rows_should_order_by_cmd()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+
+    app.proc_rows_ = {
+        make_proc_row(200, "mid", 1),
+        make_proc_row(300, "alpha", 1),
+        make_proc_row(100, "zsh", 1),
+    };
+
+    app.sort_col_ = SortColumn::Cmd;
+    app.sort_desc_ = true;
+    app.sort_rows();
+    assert(app.proc_rows_[0].cmd == "zsh");
+    assert(app.proc_rows_[1].cmd == "mid");
+    assert(app.proc_rows_[2].cmd == "alpha");
+
+    app.sort_desc_ = false;
+    app.sort_rows();
+    assert(app.proc_rows_[0].cmd == "alpha");
+    assert(app.proc_rows_[1].cmd == "mid");
+    assert(app.proc_rows_[2].cmd == "zsh");
+    std::cout << "test_sort_rows_should_order_by_cmd passed" << std::endl;
+}
+
+static void test_sort_rows_should_order_by_mem_and_tiebreak_by_pid()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+
+    app.proc_rows_ = {
+        make_proc_row(300, "c", 1),
+        make_proc_row(100, "a", 1),
+        make_proc_row(400, "d", 1),
+        make_proc_row(200, "b", 1),
+    };
+    app.usage_[300] = {0.0, 5.0};
+    app.usage_[100] = {0.0, 5.0};
+    app.usage_[400] = {0.0, 12.5};
+    // pid 200 intentionally omitted from usage_ -> usage_of() returns mem 0.0
+
+    app.sort_col_ = SortColumn::Mem;
+    app.sort_desc_ = true;
+    app.sort_rows();
+    assert(app.proc_rows_[0].pid == 400);
+    assert(app.proc_rows_[1].pid == 100);
+    assert(app.proc_rows_[2].pid == 300);
+    assert(app.proc_rows_[3].pid == 200);
+
+    app.sort_desc_ = false;
+    app.sort_rows();
+    assert(app.proc_rows_[0].pid == 200);
+    assert(app.proc_rows_[1].pid == 100);
+    assert(app.proc_rows_[2].pid == 300);
+    assert(app.proc_rows_[3].pid == 400);
+    std::cout << "test_sort_rows_should_order_by_mem_and_tiebreak_by_pid passed" << std::endl;
+}
+
+static void test_sort_rows_should_order_by_cpu_and_tiebreak_by_pid()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+
+    app.proc_rows_ = {
+        make_proc_row(300, "c", 1),
+        make_proc_row(100, "a", 1),
+        make_proc_row(200, "b", 1),
+        make_proc_row(400, "d", 1),
+    };
+    app.usage_[300] = {25.0, 0.0};
+    app.usage_[100] = {25.0, 0.0};
+    app.usage_[200] = {80.5, 0.0};
+    app.usage_[400] = {1.25, 0.0};
+
+    app.sort_col_ = SortColumn::Cpu;
+    app.sort_desc_ = true;
+    app.sort_rows();
+    assert(app.proc_rows_[0].pid == 200);
+    assert(app.proc_rows_[1].pid == 100);
+    assert(app.proc_rows_[2].pid == 300);
+    assert(app.proc_rows_[3].pid == 400);
+
+    app.sort_desc_ = false;
+    app.sort_rows();
+    assert(app.proc_rows_[0].pid == 400);
+    assert(app.proc_rows_[1].pid == 100);
+    assert(app.proc_rows_[2].pid == 300);
+    assert(app.proc_rows_[3].pid == 200);
+    std::cout << "test_sort_rows_should_order_by_cpu_and_tiebreak_by_pid passed" << std::endl;
+}
+
+static void test_sort_rows_should_tiebreak_equal_ops_by_pid()
+{
+    TraceStats stats({"/etc/hosts"});
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+
+    app.proc_rows_ = {
+        make_proc_row(300, "c", 5),
+        make_proc_row(100, "a", 5),
+        make_proc_row(400, "d", 10),
+        make_proc_row(200, "b", 5),
+    };
+
+    app.sort_col_ = SortColumn::Ops;
+    app.sort_desc_ = true;
+    app.sort_rows();
+    assert(app.proc_rows_[0].pid == 400);
+    assert(app.proc_rows_[1].pid == 100);
+    assert(app.proc_rows_[2].pid == 200);
+    assert(app.proc_rows_[3].pid == 300);
+
+    app.sort_desc_ = false;
+    app.sort_rows();
+    assert(app.proc_rows_[0].pid == 100);
+    assert(app.proc_rows_[1].pid == 200);
+    assert(app.proc_rows_[2].pid == 300);
+    assert(app.proc_rows_[3].pid == 400);
+    std::cout << "test_sort_rows_should_tiebreak_equal_ops_by_pid passed" << std::endl;
+}
+
 static void test_cycle_sort_should_walk_columns()
 {
     TraceStats &stats = *make_stats_with_procs();
@@ -781,6 +915,10 @@ int main()
     test_move_proc_cursor_should_track_row_pid_and_clamp();
     test_sample_once_should_relocate_selection_after_resort();
     test_set_sort_column_and_reverse_should_reorder_rows();
+    test_sort_rows_should_order_by_cmd();
+    test_sort_rows_should_order_by_mem_and_tiebreak_by_pid();
+    test_sort_rows_should_order_by_cpu_and_tiebreak_by_pid();
+    test_sort_rows_should_tiebreak_equal_ops_by_pid();
     test_cycle_sort_should_walk_columns();
     test_read_proc_usage_should_sample_self();
     test_read_proc_usage_should_fail_for_missing_pid();
