@@ -474,6 +474,19 @@ int main()
         assert(reported["old_file"].get<std::string>() == "/tmp/y");
     }
 
+    // A rename outside the monitored set is still rejected.
+    {
+        PostData pc;
+        pc.conf_list = {"/etc/hosts"};
+
+        struct event mvnone{};
+        mvnone.pid = 100;
+        mvnone.flag = SYS_renameat2;
+        strncpy(mvnone.filename, "/tmp/b", sizeof(mvnone.filename) - 1);
+        strncpy(mvnone.oldfilename, "/tmp/y", sizeof(mvnone.oldfilename) - 1);
+        assert(pc.is_valid_event(mvnone) == false);
+    }
+
     // Rejected events must not write a log entry: the logger's write is also
     // observed by the BPF program and would otherwise feed events back into
     // this path indefinitely.
