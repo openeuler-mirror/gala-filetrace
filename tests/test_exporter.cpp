@@ -587,6 +587,60 @@ static void test_capacity_cap_evicts_oldest()
     std::cout << "  PASS: capacity cap evicts oldest identity" << std::endl;
 }
 
+// Setting max_series = 0 disables the capacity cap so distinct identities
+// accumulate without eviction.
+static void test_capacity_cap_disabled_when_zero()
+{
+    PrometheusExporter exp("127.0.0.1:19112", 3600);
+    exp.max_series = 0;
+
+    constexpr int kCount = 6;
+    for (int i = 0; i < kCount; ++i) {
+        std::string fname = "f" + std::to_string(i) + ".txt";
+        struct event e = make_event(2100 + i, 1, "bash", fname.c_str(), "tmp", "var",
+                                    nullptr, nullptr, SYS_write, 0, 0, 9600 + i);
+        exp.set_metrics(e);
+    }
+
+    assert(info_metric_count(exp) == kCount);
+    assert(exp.gauge_cache_size_for_test() == kCount);
+    assert(exp.gauge_series_add_count == kCount);
+    assert(exp.last_access_series_add_count == kCount);
+    assert(exp.evicted_series_count == 0);
+    assert(info_has_file(exp, "/var/tmp/f0.txt"));
+    assert(info_has_file(exp, "/var/tmp/f5.txt"));
+
+    std::cout << "  PASS: max_series == 0 disables capacity cap" << std::endl;
+}
+
+// When reported_file is empty and e.flag is not one of the known path-rebuilt
+// syscalls, set_metrics() falls into the else branch (using raw e.filename
+// instead of get_full_path()) and safely maps out-of-range flags to "unknown".
+static void test_set_metrics_unknown_flag_else_branch()
+{
+    PrometheusExporter exp("127.0.0.1:19113", 30);
+
+    struct event e_max = make_event(2200, 1, "tool", "raw_name.txt", "dir1", "dir2",
+                                    nullptr, nullptr, SYS_NR_MAX, 1000, 2000, 9700);
+    exp.set_metrics(e_max);
+    assert_info_metric_labels(exp, e_max, "raw_name.txt", "unknown");
+
+    struct event e_neg = make_event(2201, 1, "tool", "neg_flag.txt", "etc", nullptr,
+                                    nullptr, nullptr, -1, 1001, 2001, 9701);
+    exp.set_metrics(e_neg);
+    assert_info_metric_labels(exp, e_neg, "neg_flag.txt", "unknown");
+
+    // Explicit reported_file still overrides even for an unknown flag.
+    struct event e_override = make_event(2202, 1, "tool", "ignored.txt", "etc", nullptr,
+                                         nullptr, nullptr, SYS_NR_MAX, 1002, 2002, 9702);
+    exp.set_metrics(e_override, "/custom/override.txt");
+    assert_info_metric_labels(exp, e_override, "/custom/override.txt", "unknown");
+
+    assert(info_metric_count(exp) == 3);
+
+    std::cout << "  PASS: set_metrics else branch uses raw filename and unknown op" << std::endl;
+}
+
 // A wall-clock "ts" label makes every event a new Prometheus series, so the
 // exported info gauge must never carry one. This guards the P1 cardinality fix.
 static void test_info_gauge_has_no_ts_label()
@@ -640,6 +694,8 @@ int main()
     test_last_access_time_is_a_value_not_a_label();
     test_expired_removes_all_series_for_one_pid();
     test_capacity_cap_evicts_oldest();
+    test_capacity_cap_disabled_when_zero();
+    test_set_metrics_unknown_flag_else_branch();
     test_info_gauge_has_no_ts_label();
 
     std::cout << "All PrometheusExporter unit tests passed." << std::endl;
