@@ -29,7 +29,7 @@ struct {
     __uint(max_entries, 1 << 24); // 16MB ring buffer
 } events SEC(".maps");
 
-static __inline struct event* bpf_create_ringbuf(void)
+static __always_inline struct event* bpf_create_ringbuf(void)
 {
     __u32 current_tgid = bpf_get_current_pid_tgid() >> 32;
     if (self_tgid != 0 && current_tgid == self_tgid) {
