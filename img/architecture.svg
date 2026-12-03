@@ -1,0 +1,139 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="680" viewBox="0 0 960 680" role="img" aria-label="gala-filetrace architecture diagram">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-indigo" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#4F46E5"/>
+    </marker>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#0F766E"/>
+    </marker>
+    <marker id="arrow-purple" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#7C3AED"/>
+    </marker>
+  </defs>
+
+  <!-- Canvas -->
+  <rect x="1" y="1" width="958" height="678" rx="12" fill="#F8FAFC" stroke="#CBD5E1" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="28" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="18" font-weight="700" fill="#0F172A">gala-filetrace Architecture</text>
+  <text x="272" y="34" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="12" fill="#64748B">eBPF 内核态采集 · 用户态守护进程与终端 UI 架构</text>
+
+  <!-- ==================== Kernel Space ==================== -->
+  <rect x="24" y="52" width="912" height="222" rx="10" fill="#EEF2FF" stroke="#818CF8" stroke-width="1.5"/>
+  <text x="40" y="76" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="13" font-weight="700" fill="#3730A3">Kernel Space (eBPF · src/filetrace.bpf.c)</text>
+
+  <!-- Process Exec Hooks -->
+  <rect x="40" y="88" width="310" height="104" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="54" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#1E293B">Process Exec Hooks</text>
+  <text x="54" y="131" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#334155">• tracepoint/syscalls/sys_enter_execve</text>
+  <text x="54" y="150" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#334155">• tracepoint/sched/sched_process_exec</text>
+  <text x="54" y="175" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#64748B">记录 ppid / comm / start_time 供回溯进程树</text>
+
+  <!-- File Operation Hooks -->
+  <rect x="370" y="88" width="550" height="104" rx="8" fill="#FFFFFF" stroke="#C7D2FE" stroke-width="1.2"/>
+  <text x="384" y="109" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#1E293B">File Operation Hooks (按当前内核版本自动选择)</text>
+  <text x="384" y="130" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#334155">• 通用: sys_enter_unlinkat, sys_enter_rename (x86), renameat, renameat2</text>
+  <text x="384" y="149" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#334155">• Kernel &lt; 6.6: tracepoint sys_enter_write, sys_enter_copy_file_range</text>
+  <text x="384" y="168" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#334155">• Kernel &gt;= 6.6: fentry/security_file_permission, fentry/vfs_copy_file_range</text>
+  <text x="384" y="185" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10.5" fill="#64748B">跳过自身进程 (self_tgid)，write/copy 探针跳过内核线程，组装 struct event</text>
+
+  <!-- BPF Map: exec_map -->
+  <rect x="40" y="212" width="310" height="48" rx="8" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2"/>
+  <text x="54" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#92400E">exec_map (LRU_HASH · 8192)</text>
+  <text x="54" y="250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#78350F">缓存父进程信息与 start_time（识别 PID 复用）</text>
+
+  <!-- BPF Map: events -->
+  <rect x="370" y="212" width="550" height="48" rx="8" fill="#FEF3C7" stroke="#D97706" stroke-width="1.2"/>
+  <text x="384" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#92400E">events (RINGBUF · 16 MB)</text>
+  <text x="384" y="250" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#78350F">写入环形缓冲区（pid / ppid / uid / gid / inode / dir1..4 / filename）</text>
+
+  <!-- Kernel internal arrows -->
+  <line x1="195" y1="192" x2="195" y2="210" stroke="#4F46E5" stroke-width="1.6" marker-end="url(#arrow-indigo)"/>
+  <line x1="645" y1="192" x2="645" y2="210" stroke="#4F46E5" stroke-width="1.6" marker-end="url(#arrow-indigo)"/>
+
+  <!-- ==================== User Space ==================== -->
+  <rect x="24" y="312" width="912" height="346" rx="10" fill="#ECFDF5" stroke="#10B981" stroke-width="1.5"/>
+  <text x="40" y="336" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="13" font-weight="700" fill="#065F46">User Space</text>
+
+  <!-- handle_event dispatcher -->
+  <rect x="445" y="328" width="400" height="36" rx="8" fill="#FFFFFF" stroke="#059669" stroke-width="1.4"/>
+  <text x="645" y="351" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#064E3B">handle_event (src/filetrace.cpp)</text>
+
+  <!-- Boundary arrow: events -> handle_event -->
+  <line x1="645" y1="260" x2="645" y2="325" stroke="#475569" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <rect x="655" y="280" width="134" height="22" rx="4" fill="#FFFFFF" stroke="#CBD5E1"/>
+  <text x="722" y="295" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" fill="#334155">ring_buffer__poll</text>
+
+  <!-- ==================== Daemon Mode Branch ==================== -->
+  <rect x="40" y="392" width="590" height="250" rx="8" fill="#F0FDFA" stroke="#0D9488" stroke-width="1.3"/>
+  <text x="54" y="413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#115E59">Daemon Mode（默认；-f 命中后仅打印日志 · src/post.cpp）</text>
+
+  <!-- PostData::process_event -->
+  <rect x="54" y="424" width="562" height="48" rx="7" fill="#FFFFFF" stroke="#5EEAD4" stroke-width="1.2"/>
+  <text x="68" y="444" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" fill="#0F172A">PostData::process_event</text>
+  <text x="68" y="462" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#475569">is_valid_event（匹配 config_list、过滤 skip_processes_list）· 回溯进程树生成 ptrace 字段</text>
+
+  <!-- Lookup arrow: Daemon Mode (PostData) -> exec_map -->
+  <line x1="195" y1="392" x2="195" y2="263" stroke="#D97706" stroke-width="1.5" stroke-dasharray="5,4" marker-end="url(#arrow)"/>
+  <rect x="116" y="280" width="158" height="22" rx="4" fill="#FFFFFF" stroke="#FCD34D"/>
+  <text x="195" y="295" text-anchor="middle" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" fill="#92400E">bpf_map_lookup_elem</text>
+
+  <!-- Output Card 1: PrometheusExporter -->
+  <rect x="54" y="498" width="178" height="130" rx="7" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.2"/>
+  <text x="66" y="518" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F766E">PrometheusExporter</text>
+  <text x="66" y="534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">src/exporter.cpp</text>
+  <text x="66" y="556" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10.5" fill="#334155">暴露 GET /metrics：</text>
+  <text x="66" y="574" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">• file_access_total</text>
+  <text x="66" y="591" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">• filetrace_info_record</text>
+  <text x="66" y="608" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">• *_last_access_seconds</text>
+
+  <!-- Output Card 2: Async Publisher -->
+  <rect x="246" y="498" width="178" height="130" rx="7" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.2"/>
+  <text x="258" y="518" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#0F766E">Async Publisher</text>
+  <text x="258" y="534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">publish = true</text>
+  <text x="258" y="556" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10.5" fill="#334155">有界队列 publish_queue</text>
+  <text x="258" y="574" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10.5" fill="#334155">后台线程通过 libcurl 发送</text>
+  <text x="258" y="592" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10.5" fill="#334155">HTTP POST 推送至</text>
+  <text x="258" y="610" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="600" fill="#0F172A">gala-ragdoll</text>
+
+  <!-- Output Card 3: Event Cache & HTTP API -->
+  <rect x="438" y="498" width="178" height="130" rx="7" fill="#FFFFFF" stroke="#99F6E4" stroke-width="1.2"/>
+  <text x="450" y="518" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700" fill="#0F766E">Event Cache &amp; API</text>
+  <text x="450" y="534" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">event_queue / cpp-httplib</text>
+  <text x="450" y="556" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10.5" fill="#334155">cache_event 写入内存队列</text>
+  <text x="450" y="573" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="10" fill="#64748B">（cache_data=true 时）</text>
+  <text x="450" y="593" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">• /monitor_file_status</text>
+  <text x="450" y="610" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#334155">• GET/POST /filetrace</text>
+
+  <!-- Arrows from PostData::process_event to 3 cards -->
+  <path d="M 335 472 L 335 485 L 143 485 L 143 496" fill="none" stroke="#0F766E" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
+  <line x1="335" y1="472" x2="335" y2="496" stroke="#0F766E" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
+  <path d="M 335 472 L 335 485 L 527 485 L 527 496" fill="none" stroke="#0F766E" stroke-width="1.5" marker-end="url(#arrow-teal)"/>
+
+  <!-- ==================== TUI Mode Branch ==================== -->
+  <rect x="648" y="392" width="272" height="250" rx="8" fill="#F5F3FF" stroke="#8B5CF6" stroke-width="1.3"/>
+  <text x="662" y="413" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="12.5" font-weight="700" fill="#5B21B6">TUI Mode（filetrace -t）</text>
+
+  <!-- TraceStats -->
+  <rect x="662" y="424" width="244" height="82" rx="7" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.2"/>
+  <text x="676" y="445" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#6D28D9">TraceStats (src/stats.cpp)</text>
+  <text x="676" y="466" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#334155">按文件与进程聚合操作计数</text>
+  <text x="676" y="485" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#334155">LRU 淘汰 + 写时复制（CoW）快照</text>
+
+  <!-- TuiApp -->
+  <rect x="662" y="534" width="244" height="94" rx="7" fill="#FFFFFF" stroke="#DDD6FE" stroke-width="1.2"/>
+  <text x="676" y="555" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11.5" font-weight="700" fill="#6D28D9">TuiApp (src/tui.cpp)</text>
+  <text x="676" y="576" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#334155">ncurses 终端界面（top 风格）</text>
+  <text x="676" y="595" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Noto Sans CJK SC', 'PingFang SC', sans-serif" font-size="11" fill="#334155">展示监控文件面板与进程表</text>
+  <text x="676" y="614" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10" fill="#64748B">filetrace-tui -d 独立演示</text>
+
+  <!-- Arrow: TraceStats -> TuiApp -->
+  <line x1="784" y1="506" x2="784" y2="531" stroke="#7C3AED" stroke-width="1.5" marker-end="url(#arrow-purple)"/>
+
+  <!-- Dispatch arrows from handle_event to Daemon & TUI -->
+  <path d="M 550 364 L 550 378 L 335 378 L 335 390" fill="none" stroke="#0F766E" stroke-width="1.6" marker-end="url(#arrow-teal)"/>
+  <path d="M 740 364 L 740 378 L 784 378 L 784 390" fill="none" stroke="#7C3AED" stroke-width="1.6" marker-end="url(#arrow-purple)"/>
+</svg>

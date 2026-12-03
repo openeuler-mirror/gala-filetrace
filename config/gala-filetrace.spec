@@ -48,7 +48,8 @@ install -d %{buildroot}/usr/lib/systemd/system
 install -m 644 config/gala-filetrace.service %{buildroot}/usr/lib/systemd/system/gala-filetrace.service
 
 %post
-# 安装后设置服务自启动并启动服务
+# 安装后重新加载单元配置、设置服务自启动并重启服务
+systemctl daemon-reload >/dev/null 2>&1 || :
 systemctl enable gala-filetrace.service >/dev/null 2>&1 || :
 systemctl restart gala-filetrace.service >/dev/null 2>&1 || :
 
@@ -58,13 +59,11 @@ if [ $1 -eq 0 ]; then
     systemctl stop gala-filetrace.service >/dev/null 2>&1 || :
     systemctl disable gala-filetrace.service >/dev/null 2>&1 || :
 fi
-rm -rf /etc/gala-filetrace/filetrace.json 2>&1
-rm -rf /usr/lib/systemd/system/gala-filetrace.service 2>&1
 
 %files
 /usr/bin/filetrace
 /usr/bin/filetrace-tui
-/etc/gala-filetrace/gala-filetrace.json
+%config(noreplace) /etc/gala-filetrace/gala-filetrace.json
 /usr/lib/systemd/system/gala-filetrace.service
 
 %clean

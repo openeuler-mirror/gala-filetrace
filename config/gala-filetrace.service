@@ -5,6 +5,7 @@ After=network.target
 [Service]
 Type=simple
 ExecStart=/usr/bin/filetrace
+LimitMEMLOCK=infinity
 Restart=on-failure
 RestartSec=2
 
