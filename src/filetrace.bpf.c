@@ -402,6 +402,15 @@ int copy_file_range(const struct trace_event_raw_sys_enter *ctx)
     }
     struct task_struct *t = (struct task_struct*)bpf_get_current_task();
 
+    // Match the fentry variant: vfs_copy_file_range() is also reached from
+    // kernel threads (e.g. nfsd), where the current task is not the process
+    // that requested the copy. Do not attribute those events to a kworker.
+    unsigned int tflags = 0;
+    bpf_probe_read(&tflags, sizeof(tflags), &t->flags);
+    if (tflags & PF_KTHREAD) {
+        return 0;
+    }
+
     struct files_struct *f = NULL;
     struct fdtable *fdt = NULL;
     struct file **fd_array = NULL;
