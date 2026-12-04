@@ -69,7 +69,12 @@ static void select_kernel_version_probes(struct filetrace_bpf *skel)
 
 static void sig_handler(int sig)
 {
-    std::cout << "Signal received: Exiting BPF program." << std::endl;
+    (void)sig;
+    // std::cout / std::cerr are not async-signal-safe: they may take an
+    // internal lock already held by the interrupted thread and deadlock.
+    // Use write() instead; the atomic flag stores below are signal-safe.
+    static const char msg[] = "Signal received: Exiting BPF program.\n";
+    (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
     // Only stop the loops here. Destroying skel from the signal handler
     // would race ring_buffer__poll on the poller thread (UAF) and leak
     // the ringbuf; cleanup happens on the main thread after the join.
