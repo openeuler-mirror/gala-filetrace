@@ -312,3 +312,90 @@ static int run_filetrace_sig_handler_tests()
     std::cout << "All filetrace sig_handler unit tests passed." << std::endl;
     return 0;
 }
+
+static int run_filetrace_sighup_reload_tests()
+{
+    std::cout << "Running filetrace SIGHUP hot-reload unit tests..." << std::endl;
+
+    bool saved_running = tui_running.load();
+    bool saved_reload = g_reload_requested.load(std::memory_order_acquire);
+    PostData *saved_post = postdata_i;
+    Logger::Level saved_level = Logger::get_level();
+
+    const std::string cfg_path = "/tmp/gala_test_filetrace_sighup_" + std::to_string(getpid()) + ".json";
+    auto write_cfg = [&](const std::string &content) {
+        std::ofstream ofs(cfg_path, std::ios::trunc);
+        assert(ofs.good());
+        ofs << content;
+    };
+
+    write_cfg(R"({
+        "config_list": ["/etc/hosts"],
+        "skip_processes_list": ["bash"],
+        "log_level": "info",
+        "host_id": "h1",
+        "domain_name": "d1",
+        "ragdoll_api": "http://127.0.0.1:8080/api"
+    })");
+
+    PostData post;
+    post.config_json = cfg_path;
+    assert(post.load_config(cfg_path) == 0);
+    Logger::set_level("info");
+
+    // sighup_handler sets g_reload_requested without stopping tui_running
+    tui_running.store(true);
+    g_reload_requested.store(false, std::memory_order_release);
+    sighup_handler(SIGHUP);
+    assert(tui_running.load() == true);
+    assert(g_reload_requested.load(std::memory_order_acquire) == true);
+
+    // process_pending_reload consumes flag and reloads config once
+    write_cfg(R"({
+        "config_list": ["/etc/passwd"],
+        "skip_processes_list": ["systemd"],
+        "log_level": "debug",
+        "host_id": "h1",
+        "domain_name": "d1",
+        "ragdoll_api": "http://127.0.0.1:8080/api"
+    })");
+
+    postdata_i = &post;
+    assert(process_pending_reload() == true);
+    assert(g_reload_requested.load(std::memory_order_acquire) == false);
+    assert(post.conf_list == std::vector<std::string>{"/etc/passwd"});
+    assert(post.skip_processes == std::vector<std::string>{"systemd"});
+    assert(post.log_level == "debug");
+    assert(Logger::get_level() == Logger::DEBUG);
+
+    // Without a new signal, a second call returns false and does not reload again
+    write_cfg(R"({
+        "config_list": ["/etc/group"],
+        "skip_processes_list": [],
+        "log_level": "error",
+        "host_id": "h1",
+        "domain_name": "d1",
+        "ragdoll_api": "http://127.0.0.1:8080/api"
+    })");
+    assert(process_pending_reload() == false);
+    assert(post.conf_list == std::vector<std::string>{"/etc/passwd"});
+    assert(Logger::get_level() == Logger::DEBUG);
+
+    // Null postdata_i still consumes the flag safely
+    postdata_i = nullptr;
+    sighup_handler(SIGHUP);
+    assert(process_pending_reload() == true);
+    assert(g_reload_requested.load(std::memory_order_acquire) == false);
+
+    unlink(cfg_path.c_str());
+    postdata_i = saved_post;
+    g_reload_requested.store(saved_reload, std::memory_order_release);
+    tui_running.store(saved_running);
+    const char *level_name = (saved_level == Logger::DEBUG) ? "debug" :
+                             (saved_level == Logger::WARN)  ? "warn" :
+                             (saved_level == Logger::ERROR) ? "error" : "info";
+    Logger::set_level(level_name);
+
+    std::cout << "All filetrace SIGHUP hot-reload unit tests passed." << std::endl;
+    return 0;
+}

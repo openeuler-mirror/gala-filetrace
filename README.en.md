@@ -159,6 +159,23 @@ To manage `filetrace` with systemd, start the service:
 systemctl start gala-filetrace
 ```
 
+After editing the configuration file, reload it via `SIGHUP` without restarting the daemon:
+
+```bash
+# Reload through systemd
+systemctl reload gala-filetrace
+
+# Or send SIGHUP directly to the daemon process
+kill -HUP <pid>
+```
+
+Hot reload behavior:
+
+- Only `config_list`, `skip_processes_list`, and `log_level` are reloaded at runtime.
+- Validation is atomic (all-or-nothing). If the file is unreadable, malformed, or any reloadable field is invalid, `filetrace` logs an `ERROR` and keeps the previous configuration active.
+- If startup-only fields (such as `port`, `log_file`, or `exporter_address`) also change on disk, `filetrace` logs a `WARN` noting that a restart is required and refreshes its in-memory config snapshot so subsequent HTTP API write-backs do not overwrite those edits.
+- In terminal UI mode (`-t`), `SIGHUP` still terminates the process so it exits cleanly when the terminal closes.
+
 ### Single-file trace mode
 
 Pass `-f` with an existing absolute path to match that file in addition to `config_list`. `filetrace` prints matched events to stdout and writes them to the log file. It skips Prometheus metric updates, event publishing, and memory caching. Startup still requires a complete configuration file and initializes the Prometheus exporter.
@@ -215,8 +232,8 @@ The default configuration file is `/etc/gala-filetrace/gala-filetrace.json`. Pas
 | `host_id` | string | None (**Required**) | Host identifier. Startup fails if empty |
 | `domain_name` | string | None (**Required**) | Host domain or data center. Startup fails if empty |
 | `cluster_id` | string | `""` | Cluster identifier |
-| `config_list` | array | None (**Required**) | Absolute paths of monitored configuration files. Cannot be empty |
-| `skip_processes_list` | array | None (**Required**) | Process names to ignore. May be an empty array `[]` |
+| `config_list` | array | None (**Required**) | Absolute paths of monitored configuration files. Cannot be empty. Supports `SIGHUP` hot reload |
+| `skip_processes_list` | array | None (**Required**) | Process names to ignore. May be an empty array `[]`. Supports `SIGHUP` hot reload |
 | `ragdoll_api` | string | None (**Required**) | Target URL for `gala-ragdoll`. Keep this key present even when `publish` is `false` |
 | `publish` | bool | `false` | Enables asynchronous event publishing to `gala-ragdoll` and starts the built-in HTTP server |
 | `exporter_address` | string | `0.0.0.0:8080` | Prometheus exporter listen address. The default config file sets `0.0.0.0:9090`. Avoid port conflicts with `server:port` when `publish` is `true` |
@@ -227,7 +244,7 @@ The default configuration file is `/etc/gala-filetrace/gala-filetrace.json`. Pas
 | `max_event_queue_size` | int | `1000` | Maximum events kept in the in-memory query queue. Non-positive values fall back to `1000` |
 | `max_publish_queue_size` | int | `10000` | Maximum events in the async publish queue. Values below `1` fall back to `10000`, values above `100000` are capped at `100000`, and the oldest event is dropped when full |
 | `max_dir_level` | int | `4` | Maximum directory depth allowed in `config_list`. Non-positive values fall back to `4`. The eBPF probe captures at most 4 parent directories, 15 bytes per directory name, and 63 bytes per filename |
-| `log_level` | string | `info` | Log level (`debug`, `info`, `warn`, or `error`). Unknown values fall back to `info` |
+| `log_level` | string | `info` | Log level (`debug`, `info`, `warn`, or `error`). Unknown values fall back to `info` at startup. Supports `SIGHUP` hot reload (strictly validated on reload) |
 | `log_file` | string | `/var/log/filetrace.log` | Log file path |
 | `log_size` | int | `100` | Log rotation threshold in MB. Set `0` to disable rotation. Negative values fail startup |
 
