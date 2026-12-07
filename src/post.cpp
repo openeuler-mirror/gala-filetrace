@@ -2,7 +2,9 @@
 #include "logger.hpp"
 #include <algorithm>
 #include <cstring>
+#include <set>
 #include <unistd.h>
+#include <unordered_set>
 
 namespace {
 
@@ -29,6 +31,18 @@ unsigned long long ticks_to_nsec(unsigned long long ticks)
     const unsigned long long hz = user_hz_value();
     return (ticks / hz) * 1000000000ULL +
            (ticks % hz) * 1000000000ULL / hz;
+}
+
+struct ReloadableConfig {
+    std::vector<std::string> conf_list;
+    std::vector<std::string> skip_processes;
+    std::string log_level;
+    Logger::Level parsed_level = Logger::INFO;
+};
+
+bool is_reloadable_key(const std::string &key)
+{
+    return key == "config_list" || key == "skip_processes_list" || key == "log_level";
 }
 
 } // namespace
@@ -359,6 +373,147 @@ int PostData::load_config(const std::string& configFile)
         LOG_ERROR("General error: " + std::string(e.what()));
     }
     return -1; 
+}
+
+int PostData::reload_config()
+{
+    return reload_config(config_json);
+}
+
+int PostData::reload_config(const std::string &configFile)
+{
+    if (configFile.empty()) {
+        LOG_ERROR("Configuration file path is empty; cannot reload.");
+        return -1;
+    }
+
+    std::set<std::string> changed_non_reloadable;
+    size_t conf_count = 0;
+    size_t skip_count = 0;
+    std::string active_log_level;
+    {
+        // Serialize disk read + apply with update_config()'s mutate + write-back
+        // so a concurrent HTTP update cannot be overwritten by a stale read.
+        std::lock_guard<std::mutex> lk(config_mutex);
+
+        std::ifstream file(configFile);
+        if (!file.is_open()) {
+            LOG_ERROR("Could not open config file for reload: " + configFile);
+            return -1;
+        }
+
+        json new_cfg;
+        try {
+            file >> new_cfg;
+        } catch (const json::parse_error &e) {
+            LOG_ERROR("JSON parse error during reload: " + std::string(e.what()));
+            return -1;
+        } catch (const std::exception &e) {
+            LOG_ERROR("Failed to read config file during reload: " + std::string(e.what()));
+            return -1;
+        }
+
+        if (!new_cfg.is_object()) {
+            LOG_ERROR("Config file root must be a JSON object during reload.");
+            return -1;
+        }
+
+        ReloadableConfig parsed;
+
+        if (!new_cfg.contains("config_list") || !new_cfg["config_list"].is_array()) {
+            LOG_ERROR("Reload rejected: 'config_list' must be an array.");
+            return -1;
+        }
+        std::unordered_set<std::string> seen_paths;
+        for (const auto &item : new_cfg["config_list"]) {
+            if (!item.is_string()) {
+                LOG_ERROR("Reload rejected: 'config_list' elements must be strings.");
+                return -1;
+            }
+            std::string normalized = normalize_monitor_path(item.get<std::string>());
+            if (!is_valid_monitor_path(normalized)) {
+                LOG_ERROR("Reload rejected: invalid monitor path: " + normalized);
+                return -1;
+            }
+            if (seen_paths.insert(normalized).second) {
+                parsed.conf_list.push_back(std::move(normalized));
+            }
+        }
+        if (parsed.conf_list.empty()) {
+            LOG_ERROR("Reload rejected: 'config_list' must not be empty.");
+            return -1;
+        }
+
+        if (!new_cfg.contains("skip_processes_list") || !new_cfg["skip_processes_list"].is_array()) {
+            LOG_ERROR("Reload rejected: 'skip_processes_list' must be an array.");
+            return -1;
+        }
+        for (const auto &item : new_cfg["skip_processes_list"]) {
+            if (!item.is_string()) {
+                LOG_ERROR("Reload rejected: 'skip_processes_list' elements must be strings.");
+                return -1;
+            }
+            parsed.skip_processes.push_back(item.get<std::string>());
+        }
+
+        if (new_cfg.contains("log_level") && !new_cfg["log_level"].is_string()) {
+            LOG_ERROR("Reload rejected: 'log_level' must be a string.");
+            return -1;
+        }
+        parsed.log_level = new_cfg.value("log_level", std::string("info"));
+        if (!Logger::parse_level_strict(parsed.log_level, parsed.parsed_level)) {
+            LOG_ERROR("Reload rejected: invalid 'log_level': " + parsed.log_level);
+            return -1;
+        }
+
+        if (config_json_obj.is_object()) {
+            for (const auto &entry : new_cfg.items()) {
+                if (is_reloadable_key(entry.key())) {
+                    continue;
+                }
+                if (!config_json_obj.contains(entry.key()) ||
+                    config_json_obj[entry.key()] != entry.value()) {
+                    changed_non_reloadable.insert(entry.key());
+                }
+            }
+            for (const auto &entry : config_json_obj.items()) {
+                if (is_reloadable_key(entry.key())) {
+                    continue;
+                }
+                if (!new_cfg.contains(entry.key())) {
+                    changed_non_reloadable.insert(entry.key());
+                }
+            }
+        }
+
+        new_cfg["config_list"] = parsed.conf_list;
+        conf_list = std::move(parsed.conf_list);
+        skip_processes = std::move(parsed.skip_processes);
+        log_level = std::move(parsed.log_level);
+        config_json_obj = std::move(new_cfg);
+        Logger::set_level(log_level);
+
+        conf_count = conf_list.size();
+        skip_count = skip_processes.size();
+        active_log_level = log_level;
+    }
+
+    if (!changed_non_reloadable.empty()) {
+        std::string keys;
+        for (const auto &key : changed_non_reloadable) {
+            if (!keys.empty()) {
+                keys += ", ";
+            }
+            keys += key;
+        }
+        LOG_WARN("Non-reloadable configuration fields changed and require restart to take effect: " + keys);
+    }
+
+    LOG_INFO("Configuration reloaded from " + configFile +
+             ": config_list=" + std::to_string(conf_count) +
+             ", skip_processes=" + std::to_string(skip_count) +
+             ", log_level=" + active_log_level);
+    return 0;
 }
 
 int PostData::process_event(struct event e)
@@ -795,8 +950,11 @@ bool PostData::is_valid_event(struct event &e)
         return false; 
     }
     std::string cmd = e.cmd;
-    if(match_process_name(skip_processes, cmd)) {
-        return false; 
+    {
+        std::lock_guard<std::mutex> lk(config_mutex);
+        if (match_process_name(skip_processes, cmd)) {
+            return false;
+        }
     }
     switch (e.flag) {
         case SYS_unlinkat:

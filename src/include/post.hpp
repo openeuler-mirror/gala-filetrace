@@ -66,6 +66,8 @@ class PostData {
         int exec_map_fd;
         static int WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
         int load_config(const std::string& configFile);
+        int reload_config();
+        int reload_config(const std::string& configFile);
         std::string convert_to_string(struct event &e);
         bool is_valid_event(struct event &e);
         std::string get_username_by_uid(unsigned int &uid);

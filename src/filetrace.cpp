@@ -29,6 +29,7 @@ static struct filetrace_bpf *skel;
 PostData *postdata_i = nullptr;
 static TraceStats *tui_stats = nullptr;   // set in TUI mode
 static std::atomic<bool> tui_running{true};
+static std::atomic<bool> g_reload_requested{false};
 static std::atomic<TuiApp *> g_tui{nullptr}; // published before the poller starts
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
 {
@@ -78,6 +79,22 @@ static void sig_handler(int sig)
     if (tui) {
         tui->request_stop();
     }
+}
+
+static void sighup_handler(int /*sig*/)
+{
+    g_reload_requested.store(true, std::memory_order_release);
+}
+
+static bool process_pending_reload()
+{
+    if (!g_reload_requested.exchange(false, std::memory_order_acq_rel)) {
+        return false;
+    }
+    if (postdata_i != nullptr) {
+        postdata_i->reload_config();
+    }
+    return true;
 }
 
 static int handle_event(void *ctx, void *data, size_t data_sz)
@@ -172,6 +189,18 @@ int main(int argc, char **argv)
 
     signal(SIGINT, sig_handler);
     signal(SIGTERM, sig_handler);
+    if (!tui_mode) {
+        struct sigaction sa{};
+        sa.sa_handler = sighup_handler;
+        sigemptyset(&sa.sa_mask);
+        sa.sa_flags = SA_RESTART;
+        if (sigaction(SIGHUP, &sa, nullptr) != 0) {
+            std::cerr << "Warning: failed to install SIGHUP handler: "
+                      << strerror(errno) << std::endl;
+        }
+    } else {
+        signal(SIGHUP, sig_handler);
+    }
 
     libbpf_set_print(libbpf_print_fn);
 
@@ -294,9 +323,11 @@ int main(int argc, char **argv)
     // Poll the ring buffer for events
     while (tui_running)
     {
+        process_pending_reload();
         err = ring_buffer__poll(ringbuf, 100);
         if (err == -EINTR) {
-            continue;   // signal-interrupted: just re-check the stop flag
+            process_pending_reload();
+            continue;
         }
         if (err < 0) {
             std::cerr << "Error: " << strerror(errno) << "("<< errno <<")"<< std::endl;

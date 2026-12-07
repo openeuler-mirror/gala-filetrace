@@ -7,6 +7,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <iterator>
 #include <netinet/in.h>
 #include <sstream>
 #include <stdexcept>
@@ -1945,11 +1946,272 @@ int main()
         std::cout << "  PASS: start_http_server unit tests" << std::endl;
     }
 
+    // PostData::reload_config unit tests
+    {
+        const std::string cfg_path = "/tmp/gala_test_reload_cfg_" + std::to_string(getpid()) + ".json";
+        const std::string log_path = "/tmp/gala_test_reload_log_" + std::to_string(getpid()) + ".log";
+        unlink(cfg_path.c_str());
+        unlink(log_path.c_str());
+
+        auto write_text = [](const std::string &path, const std::string &content) {
+            std::ofstream ofs(path, std::ios::trunc);
+            assert(ofs.good());
+            ofs << content;
+            ofs.close();
+            assert(ofs.good());
+        };
+        auto read_text = [](const std::string &path) {
+            std::ifstream ifs(path);
+            return std::string((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        };
+
+        json base_cfg = {
+            {"config_list", {"/etc/hosts"}},
+            {"skip_processes_list", {"bash"}},
+            {"log_level", "info"},
+            {"log_file", log_path},
+            {"log_size", 0},
+            {"max_dir_level", 4},
+            {"host_id", "host-1"},
+            {"domain_name", "domain-1"},
+            {"cluster_id", "cluster-1"},
+            {"ragdoll_api", "http://127.0.0.1:18080/api"},
+            {"server", "127.0.0.1"},
+            {"port", 18081},
+            {"exporter_address", "127.0.0.1:18082"}
+        };
+        write_text(cfg_path, base_cfg.dump(4));
+
+        PostData r;
+        r.config_json = cfg_path;
+        assert(r.load_config(cfg_path) == 0);
+        Logger::init(log_path, r.log_level, 0);
+        assert(Logger::get_level() == Logger::INFO);
+
+        // Happy path: trailing slash normalization, deduplication preserving order,
+        // updated skip_processes_list, log_level, and immediate is_valid_event effect
+        {
+            json updated = base_cfg;
+            updated["config_list"] = {"/etc/hosts/", "/var/log/app.conf", "/etc/hosts", "/var/log/app.conf//"};
+            updated["skip_processes_list"] = {"systemd", "cron"};
+            updated["log_level"] = "DEBUG";
+            write_text(cfg_path, updated.dump(4));
+
+            assert(r.reload_config() == 0);
+            assert(r.conf_list == (std::vector<std::string>{"/etc/hosts", "/var/log/app.conf"}));
+            assert(r.skip_processes == (std::vector<std::string>{"systemd", "cron"}));
+            assert(r.log_level == "DEBUG");
+            assert(Logger::get_level() == Logger::DEBUG);
+            assert(r.config_json_obj["config_list"] == json::array({"/etc/hosts", "/var/log/app.conf"}));
+
+            struct event ev{};
+            ev.pid = 123;
+            ev.flag = SYS_write;
+            strncpy(ev.cmd, "vim", sizeof(ev.cmd) - 1);
+            strncpy(ev.dir2, "var", sizeof(ev.dir2) - 1);
+            strncpy(ev.dir1, "log", sizeof(ev.dir1) - 1);
+            strncpy(ev.filename, "app.conf", sizeof(ev.filename) - 1);
+            assert(r.is_valid_event(ev) == true);
+
+            strncpy(ev.cmd, "systemd", sizeof(ev.cmd) - 1);
+            assert(r.is_valid_event(ev) == false);
+
+            // Empty skip_processes_list is valid and stops skipping previous processes;
+            // omitting log_level falls back to the load_config() default "info".
+            updated["skip_processes_list"] = json::array();
+            updated.erase("log_level");
+            write_text(cfg_path, updated.dump(4));
+            assert(r.reload_config() == 0);
+            assert(r.skip_processes.empty());
+            assert(r.log_level == "info");
+            assert(Logger::get_level() == Logger::INFO);
+            assert(r.is_valid_event(ev) == true);
+        }
+
+        // Atomic rollback on every invalid reload case: each invalid config also alters
+        // otherwise-valid fields so partial mutation would be caught.
+        {
+            const auto snap_conf = r.conf_list;
+            const auto snap_skip = r.skip_processes;
+            const auto snap_level_str = r.log_level;
+            const auto snap_level_enum = Logger::get_level();
+            const auto snap_json = r.config_json_obj;
+
+            auto assert_unchanged = [&]() {
+                assert(r.conf_list == snap_conf);
+                assert(r.skip_processes == snap_skip);
+                assert(r.log_level == snap_level_str);
+                assert(Logger::get_level() == snap_level_enum);
+                assert(r.config_json_obj == snap_json);
+            };
+
+            // Missing file & empty path
+            assert(r.reload_config("/tmp/gala_nonexistent_reload_cfg.json") == -1);
+            assert_unchanged();
+            assert(r.reload_config("") == -1);
+            assert_unchanged();
+
+            // Malformed JSON and non-object root
+            write_text(cfg_path, "{broken json");
+            assert(r.reload_config() == -1);
+            assert_unchanged();
+
+            write_text(cfg_path, "[]");
+            assert(r.reload_config() == -1);
+            assert_unchanged();
+
+            // Helper starting from a valid mutated config (different log_level & skip_processes)
+            auto mutated_base = [&]() {
+                json j = base_cfg;
+                j["config_list"] = {"/etc/passwd"};
+                j["skip_processes_list"] = {"rsyslogd"};
+                j["log_level"] = "error";
+                return j;
+            };
+
+            // config_list validation failures
+            {
+                json j = mutated_base();
+                j.erase("config_list");
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["config_list"] = "/etc/hosts";
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["config_list"] = {"/etc/hosts", 42};
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["config_list"] = json::array();
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["config_list"] = {"relative/path"};
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["config_list"] = {"/a/b/c/d/e"}; // depth 5 > max_dir_level 4
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+
+            // skip_processes_list validation failures
+            {
+                json j = mutated_base();
+                j.erase("skip_processes_list");
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["skip_processes_list"] = "bash";
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["skip_processes_list"] = {"bash", 99};
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+
+            // log_level validation failures (present with wrong type or invalid value)
+            {
+                json j = mutated_base();
+                j["log_level"] = nullptr;
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["log_level"] = 1;
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+            {
+                json j = mutated_base();
+                j["log_level"] = "verbose";
+                write_text(cfg_path, j.dump(4));
+                assert(r.reload_config() == -1);
+                assert_unchanged();
+            }
+        }
+
+        // Non-reloadable field changes log WARN, keep live startup fields unchanged,
+        // and preserve disk edits in config_json_obj across subsequent update_config().
+        {
+            unlink(log_path.c_str());
+            Logger::init(log_path, "info", 0);
+
+            json modified = base_cfg;
+            modified["config_list"] = {"/etc/hosts"};
+            modified["skip_processes_list"] = {"sshd"};
+            modified["log_level"] = "warn";
+            modified["port"] = 19999;
+            modified["exporter_address"] = "127.0.0.1:19998";
+            modified["extra_key"] = "added";
+            modified.erase("cluster_id");
+            write_text(cfg_path, modified.dump(4));
+
+            assert(r.reload_config() == 0);
+            assert(Logger::get_level() == Logger::WARN);
+            assert(r.port == 18081);
+            assert(r.exporter_address == "127.0.0.1:18082");
+            assert(r.config_json_obj["port"] == 19999);
+            assert(r.config_json_obj["exporter_address"] == "127.0.0.1:19998");
+            assert(r.config_json_obj["extra_key"] == "added");
+            assert(!r.config_json_obj.contains("cluster_id"));
+
+            const std::string log_content = read_text(log_path);
+            assert(log_content.find("[WARN]") != std::string::npos);
+            assert(log_content.find("port") != std::string::npos);
+            assert(log_content.find("exporter_address") != std::string::npos);
+            assert(log_content.find("extra_key") != std::string::npos);
+            assert(log_content.find("cluster_id") != std::string::npos);
+
+            assert(r.update_config(json{{"conf", "/etc/passwd"}, {"action", "add"}}) == 0);
+            json persisted = json::parse(read_text(cfg_path));
+            assert(persisted["port"] == 19999);
+            assert(persisted["exporter_address"] == "127.0.0.1:19998");
+            assert(persisted["extra_key"] == "added");
+            assert(!persisted.contains("cluster_id"));
+            assert(persisted["config_list"] == json::array({"/etc/hosts", "/etc/passwd"}));
+        }
+
+        unlink(cfg_path.c_str());
+        unlink(log_path.c_str());
+        std::cout << "  PASS: PostData::reload_config unit tests" << std::endl;
+    }
+
     // filetrace.cpp tests (see test_filetrace.cpp)
     run_filetrace_handle_event_tests();
     run_filetrace_tui_stats_tests();
     run_filetrace_kernel_version_tests();
     run_filetrace_sig_handler_tests();
+    run_filetrace_sighup_reload_tests();
 
     std::cout << "All PostData and filetrace unit tests passed." << std::endl;
     return 0;

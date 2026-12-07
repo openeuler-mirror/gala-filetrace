@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cassert>
 #include <cctype>
 #include <ctime>
@@ -859,6 +860,137 @@ static void test_rotation_backup_name_collision()
     std::cout << "  PASS: log rotation backup name collision appends _1/_2 suffix" << std::endl;
 }
 
+static void test_parse_level_strict()
+{
+    struct ValidCase {
+        const char *input;
+        Logger::Level expected;
+    };
+    const ValidCase valid_cases[] = {
+        {"debug", Logger::DEBUG},
+        {"DEBUG", Logger::DEBUG},
+        {"Debug", Logger::DEBUG},
+        {"dEbUg", Logger::DEBUG},
+        {"info",  Logger::INFO},
+        {"INFO",  Logger::INFO},
+        {"Info",  Logger::INFO},
+        {"warn",  Logger::WARN},
+        {"WARN",  Logger::WARN},
+        {"Warn",  Logger::WARN},
+        {"error", Logger::ERROR},
+        {"ERROR", Logger::ERROR},
+        {"Error", Logger::ERROR},
+    };
+    for (const auto &c : valid_cases) {
+        Logger::Level out = Logger::INFO;
+        CHECK(Logger::parse_level_strict(c.input, out) == true);
+        CHECK(out == c.expected);
+    }
+
+    const char *invalid_cases[] = {
+        "", "verbose", "warning", "err", "trace", " info", "info ", "debug1", "0"
+    };
+    for (const char *bad : invalid_cases) {
+        Logger::Level out = Logger::WARN;
+        CHECK(Logger::parse_level_strict(bad, out) == false);
+        CHECK(out == Logger::WARN);
+    }
+
+    std::cout << "  PASS: parse_level_strict accepts valid case-insensitive levels and rejects invalid ones" << std::endl;
+}
+
+static void test_set_and_get_level()
+{
+    const std::string path = "/tmp/gala_test_set_level.log";
+    unlink(path.c_str());
+
+    Logger::init(path, "info", 0);
+    CHECK(Logger::get_level() == Logger::INFO);
+
+    LOG_DEBUG("set_level_debug_1");
+    LOG_INFO("set_level_info_1");
+    {
+        std::string content = read_file(path);
+        CHECK(content.find("set_level_debug_1") == std::string::npos);
+        CHECK(content.find("set_level_info_1") != std::string::npos);
+    }
+
+    CHECK(Logger::set_level("DEBUG") == true);
+    CHECK(Logger::get_level() == Logger::DEBUG);
+    LOG_DEBUG("set_level_debug_2");
+    CHECK(read_file(path).find("set_level_debug_2") != std::string::npos);
+
+    CHECK(Logger::set_level("error") == true);
+    CHECK(Logger::get_level() == Logger::ERROR);
+    LOG_INFO("set_level_info_3");
+    LOG_WARN("set_level_warn_3");
+    LOG_ERROR("set_level_error_3");
+    {
+        std::string content = read_file(path);
+        CHECK(content.find("set_level_info_3") == std::string::npos);
+        CHECK(content.find("set_level_warn_3") == std::string::npos);
+        CHECK(content.find("set_level_error_3") != std::string::npos);
+    }
+
+    CHECK(Logger::set_level("verbose") == false);
+    CHECK(Logger::set_level("") == false);
+    CHECK(Logger::get_level() == Logger::ERROR);
+    LOG_WARN("set_level_warn_4");
+    LOG_ERROR("set_level_error_4");
+    {
+        std::string content = read_file(path);
+        CHECK(content.find("set_level_warn_4") == std::string::npos);
+        CHECK(content.find("set_level_error_4") != std::string::npos);
+    }
+
+    unlink(path.c_str());
+    std::cout << "  PASS: set_level and get_level dynamically update filtering and reject invalid levels" << std::endl;
+}
+
+static void test_concurrent_logging_and_set_level()
+{
+    const std::string path = "/tmp/gala_test_mt_set_level.log";
+    unlink(path.c_str());
+    Logger::init(path, "info", 0);
+
+    std::atomic<bool> stop{false};
+    std::thread switcher([&stop]() {
+        const char *levels[] = {"debug", "info", "warn", "error", "bogus"};
+        size_t idx = 0;
+        while (!stop.load(std::memory_order_relaxed)) {
+            Logger::set_level(levels[idx % 5]);
+            ++idx;
+        }
+    });
+
+    std::vector<std::thread> writers;
+    for (int t = 0; t < 4; ++t) {
+        writers.emplace_back([t]() {
+            for (int i = 0; i < 100; ++i) {
+                LOG_DEBUG("mt_lvl_d_" + std::to_string(t) + "_" + std::to_string(i));
+                LOG_INFO("mt_lvl_i_" + std::to_string(t) + "_" + std::to_string(i));
+                LOG_WARN("mt_lvl_w_" + std::to_string(t) + "_" + std::to_string(i));
+                LOG_ERROR("mt_lvl_e_" + std::to_string(t) + "_" + std::to_string(i));
+            }
+        });
+    }
+    for (auto &w : writers) {
+        w.join();
+    }
+    stop.store(true, std::memory_order_relaxed);
+    switcher.join();
+
+    auto lines = split_lines(read_file(path));
+    CHECK(lines.size() >= 400);
+    for (const auto &line : lines) {
+        CHECK(has_valid_iso8601_prefix(line));
+        CHECK(line.find("mt_lvl_") != std::string::npos);
+    }
+
+    unlink(path.c_str());
+    std::cout << "  PASS: concurrent logging and set_level" << std::endl;
+}
+
 int main()
 {
     std::cout << "Running Logger unit tests..." << std::endl;
@@ -876,6 +1008,9 @@ int main()
     test_rotation_backup_name_collision();
     test_max_size_zero_disables_rotation();
     test_multithreaded_concurrent_writes_and_rotation();
+    test_parse_level_strict();
+    test_set_and_get_level();
+    test_concurrent_logging_and_set_level();
 
     std::cout << "Logger unit tests passed." << std::endl;
     return 0;

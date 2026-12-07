@@ -1,4 +1,6 @@
 #include "logger.hpp"
+#include <atomic>
+#include <cctype>
 #include <cstdio>
 #include <mutex>
 #include <ctime>
@@ -13,14 +15,53 @@
 
 static int g_log_fd = -1;  // descriptor vetted once and kept open for all writes
 static std::mutex g_log_mutex;
-static Logger::Level g_log_level = Logger::INFO;
+static std::atomic<Logger::Level> g_log_level{Logger::INFO};
 static std::string g_log_filepath;
 static size_t g_max_log_size = 100 * 1024 * 1024; // default 100MB
 
+bool Logger::parse_level_strict(const std::string &level, Logger::Level &out) {
+    std::string lower;
+    lower.reserve(level.size());
+    for (unsigned char c : level) {
+        lower.push_back(static_cast<char>(std::tolower(c)));
+    }
+    if (lower == "debug") {
+        out = Logger::DEBUG;
+        return true;
+    }
+    if (lower == "info") {
+        out = Logger::INFO;
+        return true;
+    }
+    if (lower == "warn") {
+        out = Logger::WARN;
+        return true;
+    }
+    if (lower == "error") {
+        out = Logger::ERROR;
+        return true;
+    }
+    return false;
+}
+
+bool Logger::set_level(const std::string &level) {
+    Logger::Level parsed = Logger::INFO;
+    if (!parse_level_strict(level, parsed)) {
+        return false;
+    }
+    g_log_level.store(parsed, std::memory_order_relaxed);
+    return true;
+}
+
+Logger::Level Logger::get_level() {
+    return g_log_level.load(std::memory_order_relaxed);
+}
+
 static Logger::Level parse_level(const std::string &s) {
-    if (s == "warn" || s == "WARN" || s == "Warn") return Logger::WARN;
-    if (s == "error" || s == "ERROR" || s == "Error") return Logger::ERROR;
-    if (s == "debug" || s == "DEBUG" || s == "Debug") return Logger::DEBUG;
+    Logger::Level parsed = Logger::INFO;
+    if (Logger::parse_level_strict(s, parsed)) {
+        return parsed;
+    }
     return Logger::INFO;
 }
 
@@ -234,7 +275,7 @@ static bool create_log_directories(const std::string &dir) {
 
 void Logger::init(const std::string &filepath, const std::string &level, size_t max_size) {
     std::lock_guard<std::mutex> lk(g_log_mutex);
-    g_log_level = parse_level(level);
+    g_log_level.store(parse_level(level), std::memory_order_relaxed);
     g_log_filepath = filepath;
     g_max_log_size = max_size;
 
@@ -278,7 +319,7 @@ static const char *basename_of_path(const char *path) {
 }
 
 void Logger::log(Logger::Level lvl, const std::string &msg, const char *file, int line) {
-    if (severity_rank(lvl) < severity_rank(g_log_level)) return;
+    if (severity_rank(lvl) < severity_rank(g_log_level.load(std::memory_order_relaxed))) return;
     const char *lvl_s = (lvl == Logger::INFO) ? "INFO" :
                         (lvl == Logger::WARN) ? "WARN" :
                         (lvl == Logger::ERROR) ? "ERROR" :

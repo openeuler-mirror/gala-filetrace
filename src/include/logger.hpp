@@ -13,6 +13,10 @@ public:
                      const std::string &level = "info", 
                      size_t max_size = 100 * 1024 * 1024);
 
+    static bool parse_level_strict(const std::string &level, Level &out);
+    static bool set_level(const std::string &level);
+    static Level get_level();
+
     // These functions expect the caller to provide source file and line.
     // Do not use __FILE__/__LINE__ as default parameter values here —
     // they would expand to this header instead of the call site.

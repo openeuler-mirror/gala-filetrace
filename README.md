@@ -149,11 +149,28 @@ filetrace
 filetrace -c /path/to/gala-filetrace.json
 ```
 
-通过 systemd 管理服务：
+通过 systemd 启动服务：
 
 ```bash
 systemctl start gala-filetrace
 ```
+
+修改配置后，可通过 `SIGHUP` 热重载配置而无需重启进程：
+
+```bash
+# 通过 systemd 触发热重载
+systemctl reload gala-filetrace
+
+# 或直接向进程发送 SIGHUP
+kill -HUP <pid>
+```
+
+热重载行为说明：
+
+- 仅热更新 `config_list`、`skip_processes_list` 和 `log_level`。
+- 校验采用全有或全无策略，若配置文件无法读取、JSON 非法或任一热重载字段不合法，将记录 `ERROR` 并保留旧配置继续运行。
+- 若同时修改了其他仅启动期生效的字段（如 `port`、`log_file`、`exporter_address` 等），会记录 `WARN` 提示重启生效，并在内存中保留最新配置以避免后续 HTTP 接口写回时覆盖磁盘修改。
+- 终端监控模式（`-t`）下 `SIGHUP` 仍作为退出信号处理，确保终端断开时安全退出。
 
 ### 单文件跟踪模式
 
@@ -211,8 +228,8 @@ filetrace-tui -d
 | `host_id` | string | 无（**必填**） | 主机标识，为空时启动失败 |
 | `domain_name` | string | 无（**必填**） | 主机所在域或数据中心，为空时启动失败 |
 | `cluster_id` | string | `""` | 集群 ID |
-| `config_list` | array | 无（**必填**） | 监控的配置文件绝对路径列表，不能为空 |
-| `skip_processes_list` | array | 无（**必填**） | 需要忽略的进程名列表（可为空数组 `[]`） |
+| `config_list` | array | 无（**必填**） | 监控的配置文件绝对路径列表，不能为空（支持 `SIGHUP` 热重载） |
+| `skip_processes_list` | array | 无（**必填**） | 需要忽略的进程名列表，可为空数组 `[]`（支持 `SIGHUP` 热重载） |
 | `ragdoll_api` | string | 无（**必填**） | `gala-ragdoll` 接收接口 URL；即使 `publish` 为 `false`，配置中也需保留该键 |
 | `publish` | bool | `false` | 是否异步推送事件到 `gala-ragdoll`；为 `true` 时同时启动内置 HTTP Server |
 | `exporter_address` | string | `0.0.0.0:8080` | Prometheus Exporter 监听地址（仓库默认配置文件为 `0.0.0.0:9090`；`publish` 为 `true` 时需避免与 `server:port` 端口冲突） |
@@ -223,7 +240,7 @@ filetrace-tui -d
 | `max_event_queue_size` | int | `1000` | 内存事件队列最大条数；非正数回退为 `1000` |
 | `max_publish_queue_size` | int | `10000` | 异步推送队列最大条数（小于 `1` 回退为 `10000`，上限为 `100000`，队满时丢弃最旧事件） |
 | `max_dir_level` | int | `4` | `config_list` 路径允许的最大目录层级；非正数回退为 `4`（内核侧最多采集 4 级父目录、每级目录名 15 字节、文件名 63 字节） |
-| `log_level` | string | `info` | 日志级别，可选 `debug`、`info`、`warn`、`error`（未知值回退为 `info`） |
+| `log_level` | string | `info` | 日志级别，可选 `debug`、`info`、`warn`、`error`（启动时未知值回退为 `info`；支持 `SIGHUP` 热重载，重载时严格校验） |
 | `log_file` | string | `/var/log/filetrace.log` | 日志文件路径 |
 | `log_size` | int | `100` | 单个日志文件轮转阈值（MB）；`0` 表示禁用轮转，负数会导致启动失败 |
 
