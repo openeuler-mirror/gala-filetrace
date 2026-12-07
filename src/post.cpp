@@ -110,6 +110,7 @@ PostData::PostData(filetrace_bpf *skel, const std::string& configFile, bool verb
         verbose(verbose),
         monitor_file_path(monitor_file_path),
         max_dir_level(4),
+        exporter_ptr(nullptr),
         publish(false),
         max_publish_queue_size(10000)
 {
@@ -154,16 +155,32 @@ PostData::PostData(filetrace_bpf *skel, const std::string& configFile, bool verb
         }
     }
 
-    exporter_start();
-    if(publish) {
-        std::thread server_thread(&PostData::start_http_server, this);
-        server_thread.detach(); // Detach the thread to run the HTTP server in the background
+    // A partially constructed object never runs ~PostData(), so resources
+    // acquired here must be released explicitly if a later step throws: a
+    // joinable thread member would call std::terminate() while unwinding, and
+    // the exporter owns its own worker thread.
+    try {
+        exporter_start();
+        if(publish) {
+            // Keep the thread joinable: the destructor stops the server and
+            // joins it, so the worker can never outlive `this`.
+            http_server_thread_ = std::thread(&PostData::start_http_server, this);
 
-        if (publish_worker_ok.load()) {
-            publish_thread = std::thread(&PostData::publish_worker_loop, this);
+            if (publish_worker_ok.load()) {
+                publish_thread = std::thread(&PostData::publish_worker_loop, this);
+            }
         }
+        LOG_INFO("PostData initialized successfully!");
+    } catch (...) {
+        shutdown_threads();
+        if (curl_global_inited) {
+            curl_global_cleanup();
+            curl_global_inited = false;
+        }
+        delete exporter_ptr;
+        exporter_ptr = nullptr;
+        throw;
     }
-    LOG_INFO("PostData initialized successfully!");
 }
 
 // Default constructor for unit testing (does not touch eBPF or config files)
@@ -182,10 +199,15 @@ PostData::PostData()
     // Intentionally empty: test code can set fields directly.
 }
 
-PostData::~PostData()
+void PostData::shutdown_threads()
 {
-    LOG_INFO("PostData destroyed");
-    // Stop the publisher thread first so it cannot touch a half-destroyed
+    // Stop the HTTP server first: its worker captured `this` and would
+    // otherwise keep handling requests against a half-destroyed object.
+    stop_http_server();
+    if (http_server_thread_.joinable()) {
+        http_server_thread_.join();
+    }
+    // Stop the publisher thread next so it cannot touch a half-destroyed
     // object; pending events are dropped on shutdown.
     if (publish_thread.joinable()) {
         // Change the state the worker waits on while holding the same mutex it
@@ -204,6 +226,12 @@ PostData::~PostData()
                      " dropped while running)");
         }
     }
+}
+
+PostData::~PostData()
+{
+    LOG_INFO("PostData destroyed");
+    shutdown_threads();
     if (curl_global_inited) {
         curl_global_cleanup();
         curl_global_inited = false;
@@ -1383,10 +1411,26 @@ void PostData::handle_update_config_request(const std::string &body, httplib::Re
 
 void PostData::stop_http_server()
 {
-    std::lock_guard<std::mutex> lk(http_server_mutex);
+    std::unique_lock<std::mutex> lk(http_server_mutex);
     http_server_stop_requested.store(true);
-    if (http_server != nullptr) {
+    if (http_server == nullptr) {
+        // The worker has not published its server yet. It re-checks this flag
+        // while holding the mutex just before publishing, so it will return
+        // without listening.
+        return;
+    }
+    // The pointer is published, so the worker is committed to calling
+    // listen(). stop() may be a no-op if the listening socket does not exist
+    // yet, and is_running() is not a reliable "socket is ready" indicator
+    // (its meaning differs between cpp-httplib versions). Stop repeatedly
+    // until the worker's guard clears the pointer: a running server is
+    // stopped on the first call, a not-yet-listening one on a later call. The
+    // sleep also lets the worker take the mutex to clear the pointer.
+    while (http_server != nullptr) {
         http_server->stop();
+        lk.unlock();
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        lk.lock();
     }
 }
 
@@ -1446,13 +1490,8 @@ void PostData::start_http_server()
             res.set_content(response.dump(2), "application/json");
         });
     }
-    {
-        std::lock_guard<std::mutex> lk(http_server_mutex);
-        if (http_server_stop_requested.load()) {
-            return;
-        }
-        http_server = &svr;
-    }
+    // Construct the guard before publishing the pointer so it always runs
+    // once the server can be observed by stop_http_server().
     struct HttpServerGuard {
         std::mutex &mtx;
         httplib::Server *&ptr;
@@ -1462,7 +1501,17 @@ void PostData::start_http_server()
         }
     } guard{http_server_mutex, http_server};
 
+    // Keep the window between publishing the pointer and entering listen()
+    // small: stop_http_server() handles the remainder by retrying stop()
+    // until the worker clears the pointer.
     LOG_INFO("Starting HTTP server at " + server + ":" + std::to_string(port));
+    {
+        std::lock_guard<std::mutex> lk(http_server_mutex);
+        if (http_server_stop_requested.load()) {
+            return;
+        }
+        http_server = &svr;
+    }
     svr.listen(this->server.c_str(), this->port);
 }
 int PostData::get_dir_level(const std::string &path) 
