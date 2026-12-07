@@ -64,10 +64,10 @@ struct pinfo_t {
     unsigned long long start_time;
     unsigned long long parent_start_time;
     char comm[MAX_CMD_LEN]; //pid command
-    char arg1[ARGSIZE];     // pid arguments ... 
-    char arg2[ARGSIZE];
-    char arg3[ARGSIZE];
-    char arg4[ARGSIZE];
+    // No argv[] slots: the exec hooks only ever captured comm. A
+    // sched_process_exec entry (which has no argv in its tracepoint ctx)
+    // overwrites the sys_enter_execve one, and ARGSIZE (16) would truncate
+    // most real paths anyway, so any argument fields here stayed empty.
 };
 enum syscall_flag {
     SYS_unlinkat = 0,

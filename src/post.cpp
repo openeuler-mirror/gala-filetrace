@@ -803,11 +803,10 @@ void PostData::generate_proc_trace(unsigned int &pid, json &json_data,
                 break;
             }
         }
-    std::string pinfo_cmd = std::string(pinfo->comm) + " " + 
-                std::string(pinfo->arg1) + " " +
-                std::string(pinfo->arg2) + " " +
-                std::string(pinfo->arg3) + " " +
-                std::string(pinfo->arg4);
+    // Only comm is populated by the BPF exec hooks (see pinfo_t). The old
+    // concatenation appended four empty argv slots, leaving a command with
+    // trailing spaces in every ptrace entry.
+    std::string pinfo_cmd = std::string(pinfo->comm);
     // sanitize invalid UTF-8 bytes 
     pinfo_cmd = sanitize_utf8(pinfo_cmd);
     add_ptrace(json_data, std::move(pinfo_cmd), proc_id);
@@ -1013,12 +1012,8 @@ int  PostData::get_procinfo_by_pid_from_map(struct pinfo_t *pinfo , unsigned int
         LOG_DEBUG("No pinfo in map for PID " + std::to_string(pid) + ", ret:" + std::to_string(ret));
         return -1;
     }
-    LOG_INFO("Found pinfo in map for PID " + std::to_string(pid) + ": " 
-                 + std::string(pinfo->comm) + ", args: " 
-                 + std::string(pinfo->arg1) + " " 
-                 + std::string(pinfo->arg2) + " "
-                 + std::string(pinfo->arg3) + " "
-                 + std::string(pinfo->arg4));
+    LOG_DEBUG("Found pinfo in map for PID " + std::to_string(pid) +
+              ": " + std::string(pinfo->comm));
     return 0;
 }
 
