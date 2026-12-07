@@ -1315,6 +1315,201 @@ static void test_handle_mouse_non_main_page_should_ignore_clicks()
     std::cout << "test_handle_mouse_non_main_page_should_ignore_clicks passed" << std::endl;
 }
 
+static void test_move_cursor_should_dispatch_by_focus()
+{
+    TraceStats stats({"/dev0", "/dev1", "/dev2", "/dev3", "/dev4"});
+    for (unsigned int pid : {100u, 200u, 300u}) {
+        event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.pid = pid;
+        ev.flag = SYS_write;
+        strncpy(ev.filename, "dev0", sizeof(ev.filename) - 1);
+        stats.on_event(ev, "/dev0");
+    }
+
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.dev_height_ = 5;  // visible = 5 - DEV_HEADER(2) - 1 = 2, max_scroll = 3
+    app.sample_once();
+
+    // Procs focus: moves process cursor and leaves device_scroll_ untouched.
+    app.focus_ = Focus::Procs;
+    app.move_cursor(1);
+    assert(app.proc_cursor_ == 1);
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == app.proc_rows_[1].pid);
+    assert(app.device_scroll_ == 0);
+
+    app.move_cursor(-1);
+    assert(app.proc_cursor_ == 0);
+    assert(app.selected_pid_ == app.proc_rows_[0].pid);
+    assert(app.device_scroll_ == 0);
+
+    // Devices focus: scrolls device list and leaves process selection untouched.
+    app.focus_ = Focus::Devices;
+    app.selection_active_ = false;
+    app.selected_pid_ = 0;
+    app.move_cursor(1);
+    assert(app.device_scroll_ == 1);
+    assert(app.proc_cursor_ == 0);
+    assert(!app.selection_active_);
+    assert(app.selected_pid_ == 0);
+
+    app.move_cursor(-10);
+    assert(app.device_scroll_ == 0);
+    assert(app.proc_cursor_ == 0);
+    assert(!app.selection_active_);
+    std::cout << "test_move_cursor_should_dispatch_by_focus passed" << std::endl;
+}
+
+static void test_scroll_list_should_clamp_bounds_and_guard_empty()
+{
+    TraceStats stats({"/dev0", "/dev1", "/dev2", "/dev3", "/dev4"});
+    for (unsigned int pid : {100u, 200u, 300u}) {
+        event ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.pid = pid;
+        ev.flag = SYS_write;
+        strncpy(ev.filename, "dev0", sizeof(ev.filename) - 1);
+        stats.on_event(ev, "/dev0");
+    }
+
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    // Devices focus: visible <= 0 must be a no-op.
+    app.focus_ = Focus::Devices;
+    app.dev_height_ = 3;  // visible = 3 - 2 - 1 = 0
+    app.device_scroll_ = 1;
+    app.scroll_list(2);
+    assert(app.device_scroll_ == 1);
+    app.dev_height_ = 0;  // visible = -3
+    app.scroll_list(-1);
+    assert(app.device_scroll_ == 1);
+
+    // Devices focus: normal scroll and upper/lower bound clamp.
+    app.dev_height_ = 5;  // visible = 2, 5 devices => max_scroll = 3
+    app.device_scroll_ = 0;
+    app.scroll_list(2);
+    assert(app.device_scroll_ == 2);
+    app.scroll_list(100);
+    assert(app.device_scroll_ == 3);
+    app.scroll_list(-2);
+    assert(app.device_scroll_ == 1);
+    app.scroll_list(-100);
+    assert(app.device_scroll_ == 0);
+
+    // Devices focus: fewer rows than visible height clamps to 0.
+    app.dev_height_ = 10;  // visible = 7 > 5
+    app.scroll_list(3);
+    assert(app.device_scroll_ == 0);
+
+    // Devices focus: empty device list clamps to 0.
+    app.snap_.devices.clear();
+    app.dev_height_ = 5;
+    app.scroll_list(5);
+    assert(app.device_scroll_ == 0);
+    app.scroll_list(-5);
+    assert(app.device_scroll_ == 0);
+
+    // Procs focus: delegates to move_proc_cursor with clamp and empty guard.
+    app.focus_ = Focus::Procs;
+    app.scroll_list(2);
+    assert(app.proc_cursor_ == 2);
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == app.proc_rows_[2].pid);
+
+    app.scroll_list(50);
+    assert(app.proc_cursor_ == 2);
+    app.scroll_list(-50);
+    assert(app.proc_cursor_ == 0);
+
+    app.proc_rows_.clear();
+    app.selection_active_ = false;
+    app.selected_pid_ = 0;
+    app.scroll_list(1);
+    assert(!app.selection_active_);
+    assert(app.proc_cursor_ == 0);
+    std::cout << "test_scroll_list_should_clamp_bounds_and_guard_empty passed" << std::endl;
+}
+
+static void test_open_detail_should_guard_focus_empty_and_bounds()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    // Non-Procs focus: must not open detail page.
+    app.focus_ = Focus::Devices;
+    app.open_detail();
+    assert(app.page_ == Page::Main);
+    assert(app.detail_pid_ == 0);
+
+    // Cursor out of bounds: must not open detail page.
+    app.focus_ = Focus::Procs;
+    app.proc_cursor_ = (int)app.proc_rows_.size();
+    app.open_detail();
+    assert(app.page_ == Page::Main);
+    assert(app.detail_pid_ == 0);
+
+    // Valid Procs selection: opens detail page for cursor's pid.
+    app.proc_cursor_ = 1;
+    app.open_detail();
+    assert(app.page_ == Page::Detail);
+    assert(app.detail_pid_ == app.proc_rows_[1].pid);
+
+    // Empty process list: must not open detail page.
+    app.page_ = Page::Main;
+    app.detail_pid_ = 0;
+    app.proc_cursor_ = 0;
+    app.proc_rows_.clear();
+    app.open_detail();
+    assert(app.page_ == Page::Main);
+    assert(app.detail_pid_ == 0);
+    std::cout << "test_open_detail_should_guard_focus_empty_and_bounds passed" << std::endl;
+}
+
+static void test_escape_should_navigate_back_clear_selection_or_quit()
+{
+    TraceStats &stats = *make_stats_with_procs();
+    TuiOptions opts;
+    TuiApp app(stats, opts);
+    app.sample_once();
+
+    app.selection_active_ = true;
+    app.selected_pid_ = 200;
+
+    // Help -> Main without clearing selection or quitting.
+    app.page_ = Page::Help;
+    app.escape();
+    assert(app.page_ == Page::Main);
+    assert(app.running_.load());
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == 200);
+
+    // Detail -> Main without clearing selection or quitting.
+    app.page_ = Page::Detail;
+    app.escape();
+    assert(app.page_ == Page::Main);
+    assert(app.running_.load());
+    assert(app.selection_active_);
+    assert(app.selected_pid_ == 200);
+
+    // Main with active selection -> clears selection, keeps running.
+    app.escape();
+    assert(app.page_ == Page::Main);
+    assert(!app.selection_active_);
+    assert(app.selected_pid_ == 0);
+    assert(app.running_.load());
+
+    // Main without selection -> quits.
+    app.escape();
+    assert(!app.running_.load());
+    std::cout << "test_escape_should_navigate_back_clear_selection_or_quit passed" << std::endl;
+}
+
 int main()
 {
     test_constructor_should_clamp_refresh_ms();
@@ -1351,6 +1546,10 @@ int main()
     test_handle_mouse_row_click_should_select_process();
     test_handle_mouse_outside_table_should_clear_selection();
     test_handle_mouse_non_main_page_should_ignore_clicks();
+    test_move_cursor_should_dispatch_by_focus();
+    test_scroll_list_should_clamp_bounds_and_guard_empty();
+    test_open_detail_should_guard_focus_empty_and_bounds();
+    test_escape_should_navigate_back_clear_selection_or_quit();
     std::cout << "All TuiApp unit tests passed" << std::endl;
     return 0;
 }
