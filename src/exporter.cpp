@@ -161,7 +161,9 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
         filename = reported_file;
     } else if (e.flag == SYS_write || e.flag == SYS_unlinkat ||
                e.flag == SYS_copy_file_range || e.flag == SYS_rename ||
-               e.flag == SYS_renameat || e.flag == SYS_renameat2)
+               e.flag == SYS_renameat || e.flag == SYS_renameat2 ||
+               e.flag == SYS_truncate || e.flag == SYS_chmod ||
+               e.flag == SYS_chown)
     {
         filename = get_full_path(&e);
     } else {

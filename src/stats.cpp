@@ -120,13 +120,16 @@ static size_t trim_table(std::shared_ptr<std::map<std::string, uint64_t>> &table
 static uint64_t classify_flag(int flag)
 {
     switch (flag) {
-        case SYS_write:            return 1 << 0;
-        case SYS_copy_file_range:  return 1 << 0;
-        case SYS_unlinkat:   return 1 << 2;
+        case SYS_write:
+        case SYS_copy_file_range:
+        case SYS_truncate:       return 1 << 0;
+        case SYS_unlinkat:       return 1 << 2;
         case SYS_rename:
         case SYS_renameat:
-        case SYS_renameat2:  return 1 << 3;
-        default:             return 1 << 4;
+        case SYS_renameat2:      return 1 << 3;
+        case SYS_chmod:
+        case SYS_chown:
+        default:                 return 1 << 4;
     }
 }
 

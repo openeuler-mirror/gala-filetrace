@@ -7,6 +7,7 @@
 #include <getopt.h>
 
 #include <bpf/bpf.h>
+#include <bpf/btf.h>
 #include <bpf/libbpf.h>
 #include <unistd.h>
 #include <signal.h>
@@ -59,6 +60,49 @@ static bool running_kernel_at_least(int want_major, int want_minor)
     return major > want_major || (major == want_major && minor >= want_minor);
 }
 
+enum class NotifyProbe {
+    None,
+    Fentry,
+    KprobeV2,
+    KprobeV1,
+};
+
+static NotifyProbe choose_notify_change_probe(int btf_param_count,
+                                              bool kernel_at_least_6_6)
+{
+    if (btf_param_count == 3) {
+        return NotifyProbe::KprobeV1;
+    }
+    if (btf_param_count == 4) {
+        return kernel_at_least_6_6 ? NotifyProbe::Fentry : NotifyProbe::KprobeV2;
+    }
+    // Fail closed when notify_change() BTF is missing or has an unexpected
+    // parameter count: guessing from uname risks reading wrong registers on
+    // backported kernels and emitting corrupted audit events.
+    return NotifyProbe::None;
+}
+
+static int query_notify_change_btf_params()
+{
+    struct btf *vmlinux_btf = btf__load_vmlinux_btf();
+    if (libbpf_get_error(vmlinux_btf)) {
+        return -1;
+    }
+    int param_count = -1;
+    __s32 func_id = btf__find_by_name_kind(vmlinux_btf, "notify_change", BTF_KIND_FUNC);
+    if (func_id > 0) {
+        const struct btf_type *func_t = btf__type_by_id(vmlinux_btf, func_id);
+        if (func_t && func_t->type > 0) {
+            const struct btf_type *proto_t = btf__type_by_id(vmlinux_btf, func_t->type);
+            if (proto_t && btf_is_func_proto(proto_t)) {
+                param_count = static_cast<int>(btf_vlen(proto_t));
+            }
+        }
+    }
+    btf__free(vmlinux_btf);
+    return param_count;
+}
+
 static void select_kernel_version_probes(struct filetrace_bpf *skel)
 {
     bool use_fentry = running_kernel_at_least(6, 6);
@@ -66,6 +110,59 @@ static void select_kernel_version_probes(struct filetrace_bpf *skel)
     bpf_program__set_autoload(skel->progs.copy_file_range, !use_fentry);
     bpf_program__set_autoload(skel->progs.trace_write, use_fentry);
     bpf_program__set_autoload(skel->progs.write, !use_fentry);
+
+    int btf_params = query_notify_change_btf_params();
+    NotifyProbe notify_probe = choose_notify_change_probe(btf_params, use_fentry);
+    if (notify_probe == NotifyProbe::None) {
+        std::cerr << "Warning: unavailable or unsupported notify_change BTF parameter count ("
+                  << btf_params << "), disabling truncate/chmod/chown probes."
+                  << std::endl;
+    }
+    bpf_program__set_autoload(skel->progs.trace_notify_change,
+                              notify_probe == NotifyProbe::Fentry);
+    bpf_program__set_autoload(skel->progs.kprobe_notify_change_v2,
+                              notify_probe == NotifyProbe::KprobeV2);
+    bpf_program__set_autoload(skel->progs.kprobe_notify_change_v1,
+                              notify_probe == NotifyProbe::KprobeV1);
+}
+
+static bool is_optional_notify_program(const struct filetrace_bpf *skel,
+                                       const struct bpf_program *prog)
+{
+    return prog == skel->progs.trace_notify_change ||
+           prog == skel->progs.kprobe_notify_change_v2 ||
+           prog == skel->progs.kprobe_notify_change_v1;
+}
+
+// Attach loaded programs individually so an optional notify_change attach
+// failure (e.g. CONFIG_KPROBES=n or restricted symbol) logs a warning without
+// breaking core filetrace monitoring. Compatible with libbpf 0.8+.
+static int attach_bpf_programs(struct filetrace_bpf *skel)
+{
+    const struct bpf_object_skeleton *s = skel->skeleton;
+    for (int i = 0; i < s->prog_cnt; ++i) {
+        struct bpf_program *prog = *s->progs[i].prog;
+        if (!bpf_program__autoload(prog)) {
+            continue;
+        }
+        struct bpf_link *link = bpf_program__attach(prog);
+        long err = libbpf_get_error(link);
+        if (!link || err != 0) {
+            int err_no = err ? static_cast<int>(-err) : errno;
+            if (is_optional_notify_program(skel, prog)) {
+                std::cerr << "Warning: failed to attach optional probe '"
+                          << s->progs[i].name << "' (" << strerror(err_no)
+                          << "), continuing without truncate/chmod/chown monitoring."
+                          << std::endl;
+                continue;
+            }
+            std::cerr << "Failed to attach eBPF program '" << s->progs[i].name
+                      << "': " << strerror(err_no) << std::endl;
+            return err_no ? -err_no : -1;
+        }
+        *s->progs[i].link = link;
+    }
+    return 0;
 }
 
 static void sig_handler(int sig)
@@ -237,11 +334,10 @@ int main(int argc, char **argv)
             return -ENOMEM;
         }
     }
-    // Attach the eBPF program to its hook
-    err = filetrace_bpf__attach(skel);
+    // Attach the eBPF programs to their hooks
+    err = attach_bpf_programs(skel);
     if (err) 
     {
-        std::cerr << "Failed to attach eBPF program!" << std::endl;
         delete postdata_i;
         filetrace_bpf__destroy(skel);
         return err;

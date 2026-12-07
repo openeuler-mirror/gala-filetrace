@@ -138,6 +138,23 @@ static int run_filetrace_handle_event_tests()
         assert(arr[0]["filename"] == "/etc/hosts");
     }
 
+    // non-verbose valid SYS_truncate, SYS_chmod (on dotfile), SYS_chown
+    post.conf_list = {"/etc/hosts", "/etc/.env"};
+    struct event trunc_ev = make_event(301, "truncate", "hosts", "etc", SYS_truncate, 0, 0);
+    struct event chmod_ev = make_event(302, "chmod", ".env", "etc", SYS_chmod, 0, 0);
+    struct event chown_ev = make_event(303, "chown", "hosts", "etc", SYS_chown, 0, 0);
+    assert(handle_event(nullptr, &trunc_ev, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &chmod_ev, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &chown_ev, sizeof(struct event)) == 0);
+    {
+        auto arr = post.get_events_from_queue(10);
+        assert(arr.is_array());
+        assert(arr.size() == 3);
+        assert(arr[0]["pid"] == 301 && arr[0]["syscall"] == "sys_enter_truncate");
+        assert(arr[1]["pid"] == 302 && arr[1]["syscall"] == "sys_enter_chmod" && arr[1]["filename"] == ".env");
+        assert(arr[2]["pid"] == 303 && arr[2]["syscall"] == "sys_enter_chown");
+    }
+
     postdata_i = saved;
     std::cout << "All filetrace handle_event unit tests passed." << std::endl;
     return 0;
@@ -240,6 +257,23 @@ static int run_filetrace_tui_stats_tests()
         assert(snap.dropped_events == 3);
     }
 
+    // SYS_truncate -> writes, SYS_chmod & SYS_chown -> others in TUI mode
+    struct event e_trunc = make_event(408, "truncate", "hosts", "etc", SYS_truncate, 0, 0);
+    struct event e_chmod = make_event(409, "chmod", "nginx.conf", "nginx", SYS_chmod, 0, 0, "etc");
+    struct event e_chown = make_event(410, "chown", "nginx.conf", "nginx", SYS_chown, 0, 0, "etc");
+    assert(handle_event(nullptr, &e_trunc, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e_chmod, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e_chown, sizeof(struct event)) == 0);
+    {
+        StatsSnapshot snap = stats.snapshot();
+        assert(snap.total_events == 7);
+        assert(snap.dropped_events == 3);
+        const DeviceStat *etc_dev = find_device(snap, "/etc");
+        const DeviceStat *nginx_dev = find_device(snap, "/etc/nginx");
+        assert(etc_dev != nullptr && etc_dev->ops == 2 && etc_dev->writes == 2);
+        assert(nginx_dev != nullptr && nginx_dev->ops == 4 && nginx_dev->others == 2);
+    }
+
     postdata_i = saved_post;
     tui_stats = saved_stats;
     std::cout << "All filetrace handle_event TUI stats unit tests passed." << std::endl;
@@ -278,6 +312,31 @@ static int run_filetrace_kernel_version_tests()
     assert(running_kernel_at_least(6, 6) == expected_6_6);
 
     std::cout << "All filetrace running_kernel_at_least unit tests passed." << std::endl;
+    return 0;
+}
+
+static int run_filetrace_notify_probe_tests()
+{
+    std::cout << "Running filetrace choose_notify_change_probe unit tests..." << std::endl;
+
+    // BTF 3 params always selects kprobe v1 regardless of reported kernel version
+    assert(choose_notify_change_probe(3, false) == NotifyProbe::KprobeV1);
+    assert(choose_notify_change_probe(3, true) == NotifyProbe::KprobeV1);
+
+    // BTF 4 params uses fentry on >= 6.6 and kprobe v2 on older kernels (incl. backports)
+    assert(choose_notify_change_probe(4, true) == NotifyProbe::Fentry);
+    assert(choose_notify_change_probe(4, false) == NotifyProbe::KprobeV2);
+
+    // Unknown or missing BTF (<= 0 or unsupported count) fails closed instead of guessing
+    assert(choose_notify_change_probe(-1, true) == NotifyProbe::None);
+    assert(choose_notify_change_probe(-1, false) == NotifyProbe::None);
+    assert(choose_notify_change_probe(0, true) == NotifyProbe::None);
+    assert(choose_notify_change_probe(0, false) == NotifyProbe::None);
+    assert(choose_notify_change_probe(1, false) == NotifyProbe::None);
+    assert(choose_notify_change_probe(2, true) == NotifyProbe::None);
+    assert(choose_notify_change_probe(5, true) == NotifyProbe::None);
+
+    std::cout << "All filetrace choose_notify_change_probe unit tests passed." << std::endl;
     return 0;
 }
 

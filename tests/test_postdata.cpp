@@ -288,6 +288,90 @@ int main()
         std::cout << "  PASS: is_valid_event filters empty and dotfile names for SYS_unlinkat/SYS_write" << std::endl;
     }
 
+    // SYS_truncate, SYS_chmod, SYS_chown: allow explicitly monitored dotfiles
+    // and dotdirs while still rejecting empty leaf names, unmonitored paths,
+    // pid == 0, and skipped processes.
+    {
+        PostData attr_pd;
+        attr_pd.conf_list = {"/etc", "/etc/hosts", "/etc/nginx", "/etc/.env", "/root/.ssh"};
+        attr_pd.skip_processes = {"skipme"};
+        attr_pd.cache_data = true;
+        attr_pd.max_event_queue_size = 16;
+
+        const struct {
+            int flag;
+            const char *syscall;
+        } cases[] = {
+            {SYS_truncate, "sys_enter_truncate"},
+            {SYS_chmod, "sys_enter_chmod"},
+            {SYS_chown, "sys_enter_chown"},
+        };
+
+        for (const auto &c : cases) {
+            struct event ev{};
+            ev.pid = 200;
+            ev.ppid = 1;
+            ev.flag = c.flag;
+            strncpy(ev.cmd, "chmod", sizeof(ev.cmd) - 1);
+            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
+
+            // Normal monitored file
+            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
+            assert(attr_pd.is_valid_event(ev) == true);
+            assert(attr_pd.get_reported_path(&ev) == "/etc/hosts");
+
+            // Monitored directory
+            strncpy(ev.filename, "nginx", sizeof(ev.filename) - 1);
+            assert(attr_pd.is_valid_event(ev) == true);
+            assert(attr_pd.get_reported_path(&ev) == "/etc/nginx");
+
+            // Explicitly monitored dotfile
+            strncpy(ev.filename, ".env", sizeof(ev.filename) - 1);
+            assert(attr_pd.is_valid_event(ev) == true);
+            assert(attr_pd.get_reported_path(&ev) == "/etc/.env");
+            json parsed = json::parse(attr_pd.convert_to_string(ev));
+            assert(parsed["flag"].get<int>() == c.flag);
+            assert(parsed["syscall"].get<std::string>() == c.syscall);
+            assert(parsed["file"].get<std::string>() == "/etc/.env");
+
+            // cache_event stores flag, syscall, and filename
+            attr_pd.cache_event(&ev);
+            auto cached = attr_pd.get_events_from_queue(10);
+            assert(cached.size() == 1);
+            assert(cached[0]["flag"].get<int>() == c.flag);
+            assert(cached[0]["syscall"].get<std::string>() == c.syscall);
+            assert(cached[0]["filename"].get<std::string>() == ".env");
+
+            // Explicitly monitored dotdir
+            memset(ev.dir1, 0, sizeof(ev.dir1));
+            strncpy(ev.dir1, "root", sizeof(ev.dir1) - 1);
+            strncpy(ev.filename, ".ssh", sizeof(ev.filename) - 1);
+            assert(attr_pd.is_valid_event(ev) == true);
+            assert(attr_pd.get_reported_path(&ev) == "/root/.ssh");
+
+            // Unmonitored dotfile and unmonitored regular file -> rejected
+            memset(ev.dir1, 0, sizeof(ev.dir1));
+            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
+            strncpy(ev.filename, ".unmonitored", sizeof(ev.filename) - 1);
+            assert(attr_pd.is_valid_event(ev) == false);
+            strncpy(ev.filename, "shadow", sizeof(ev.filename) - 1);
+            assert(attr_pd.is_valid_event(ev) == false);
+
+            // Empty leaf filename -> rejected even though /etc is monitored
+            ev.filename[0] = '\0';
+            assert(attr_pd.is_valid_event(ev) == false);
+
+            // pid == 0 and skipped process -> rejected
+            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
+            ev.pid = 0;
+            assert(attr_pd.is_valid_event(ev) == false);
+            ev.pid = 200;
+            strncpy(ev.cmd, "skipme", sizeof(ev.cmd) - 1);
+            assert(attr_pd.is_valid_event(ev) == false);
+        }
+        std::cout << "  PASS: SYS_truncate/SYS_chmod/SYS_chown validation, serialization, and caching" << std::endl;
+    }
+
     // =========================================================================
     // SYS_rename, SYS_renameat, SYS_renameat2 tests:
     // 1. is_valid_event matches EITHER side of the rename through
@@ -2210,6 +2294,7 @@ int main()
     run_filetrace_handle_event_tests();
     run_filetrace_tui_stats_tests();
     run_filetrace_kernel_version_tests();
+    run_filetrace_notify_probe_tests();
     run_filetrace_sig_handler_tests();
     run_filetrace_sighup_reload_tests();
 

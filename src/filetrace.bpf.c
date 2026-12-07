@@ -805,3 +805,146 @@ int write(const struct trace_event_raw_sys_enter *ctx)
     bpf_ringbuf_submit(e, 0);
     return 0;
 }
+
+#ifndef ATTR_MODE
+#define ATTR_MODE      (1 << 0)
+#endif
+#ifndef ATTR_UID
+#define ATTR_UID       (1 << 1)
+#endif
+#ifndef ATTR_GID
+#define ATTR_GID       (1 << 2)
+#endif
+#ifndef ATTR_SIZE
+#define ATTR_SIZE      (1 << 3)
+#endif
+#ifndef ATTR_KILL_SUID
+#define ATTR_KILL_SUID (1 << 11)
+#endif
+#ifndef ATTR_KILL_SGID
+#define ATTR_KILL_SGID (1 << 12)
+#endif
+
+static __always_inline void emit_dentry_event(struct task_struct *t,
+                                              struct dentry *dentry,
+                                              struct inode *inode,
+                                              int flag)
+{
+    unsigned long ino = 0;
+    struct qstr dname = {};
+    if (bpf_core_read(&ino, sizeof(ino), &inode->i_ino) < 0) {
+        return;
+    }
+    if (bpf_core_read(&dname, sizeof(dname), &dentry->d_name) < 0 || !dname.name) {
+        return;
+    }
+
+    struct event *e = bpf_create_ringbuf();
+    if (!e) {
+        return;
+    }
+    e->flag = flag;
+
+    u64 uid_gid = bpf_get_current_uid_gid();
+    e->uid = (u32)uid_gid;
+    e->gid = (u32)(uid_gid >> 32);
+    e->pid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    e->start_time = current_start_boottime(t);
+    bpf_get_current_comm(&e->cmd, sizeof(e->cmd));
+
+    struct task_struct *p = NULL;
+    if (bpf_core_read(&p, sizeof(p), &t->real_parent) == 0 && p) {
+        bpf_core_read(&e->ppid, sizeof(e->ppid), &p->tgid);
+        bpf_core_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
+    }
+
+    e->i_ino = ino;
+    fill_parent_dirs(e, dentry);
+    if (bpf_probe_read_str(&e->filename, sizeof(e->filename), dname.name) < 0) {
+        bpf_ringbuf_discard(e, 0);
+        return;
+    }
+
+    #ifdef GALA_DEBUG
+    bpf_printk("notify_change detected: flag=%d, pid=%u, file='%s'\n",
+               flag, e->pid, e->filename);
+    #endif
+    bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline int handle_notify_change(struct dentry *dentry, struct iattr *attr)
+{
+    if (!dentry || !attr) {
+        return 0;
+    }
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    if (!t) {
+        return 0;
+    }
+    unsigned int tflags = 0;
+    if (bpf_core_read(&tflags, sizeof(tflags), &t->flags) < 0 ||
+        (tflags & PF_KTHREAD)) {
+        return 0;
+    }
+
+    unsigned int ia_valid = 0;
+    if (bpf_core_read(&ia_valid, sizeof(ia_valid), &attr->ia_valid) < 0) {
+        return 0;
+    }
+
+    bool is_truncate = (ia_valid & ATTR_SIZE) != 0;
+    bool is_chown = (ia_valid & (ATTR_UID | ATTR_GID)) != 0;
+    // Exclude kernel-internal SUID/SGID stripping during writes/chowns.
+    bool is_chmod = (ia_valid & ATTR_MODE) != 0 &&
+                    !(ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID));
+    if (!is_truncate && !is_chown && !is_chmod) {
+        return 0;
+    }
+
+    struct inode *inode = NULL;
+    if (bpf_core_read(&inode, sizeof(inode), &dentry->d_inode) < 0 || !inode) {
+        return 0;
+    }
+    umode_t mode = 0;
+    if (bpf_core_read(&mode, sizeof(mode), &inode->i_mode) < 0) {
+        return 0;
+    }
+    umode_t ft = mode & S_IFMT;
+
+    if (is_truncate && ft == S_IFREG) {
+        emit_dentry_event(t, dentry, inode, SYS_truncate);
+    }
+    if (ft == S_IFREG || ft == S_IFDIR || ft == S_IFLNK) {
+        if (is_chmod) {
+            emit_dentry_event(t, dentry, inode, SYS_chmod);
+        }
+        if (is_chown) {
+            emit_dentry_event(t, dentry, inode, SYS_chown);
+        }
+    }
+    return 0;
+}
+
+// Linux >= 5.12 added a userns/idmap first argument to notify_change();
+// void * avoids depending on struct mnt_idmap on older build headers.
+SEC("fentry/notify_change")
+int BPF_PROG(trace_notify_change, void *idmap, struct dentry *dentry, struct iattr *attr)
+{
+    return handle_notify_change(dentry, attr);
+}
+
+SEC("kprobe/notify_change")
+int kprobe_notify_change_v2(struct pt_regs *ctx)
+{
+    struct dentry *dentry = (struct dentry *)PT_REGS_PARM2(ctx);
+    struct iattr *attr = (struct iattr *)PT_REGS_PARM3(ctx);
+    return handle_notify_change(dentry, attr);
+}
+
+SEC("kprobe/notify_change")
+int kprobe_notify_change_v1(struct pt_regs *ctx)
+{
+    struct dentry *dentry = (struct dentry *)PT_REGS_PARM1(ctx);
+    struct iattr *attr = (struct iattr *)PT_REGS_PARM2(ctx);
+    return handle_notify_change(dentry, attr);
+}

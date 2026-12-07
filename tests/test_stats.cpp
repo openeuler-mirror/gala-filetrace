@@ -189,6 +189,42 @@ static void test_copy_file_range_is_write()
     std::cout << "test_copy_file_range_is_write passed" << std::endl;
 }
 
+static void test_truncate_chmod_chown_classification()
+{
+    TraceStats stats({"/etc/hosts", "/etc/.env"});
+
+    struct event e_trunc = make_event(101, "truncate", "hosts", SYS_truncate);
+    snprintf(e_trunc.dir1, sizeof(e_trunc.dir1), "etc");
+    assert(TraceStats::event_path(e_trunc) == "/etc/hosts");
+    stats.on_event(e_trunc, "/etc/hosts");
+
+    struct event e_chmod = make_event(102, "chmod", ".env", SYS_chmod);
+    snprintf(e_chmod.dir1, sizeof(e_chmod.dir1), "etc");
+    assert(TraceStats::event_path(e_chmod) == "/etc/.env");
+    stats.on_event(e_chmod, "/etc/hosts");
+
+    struct event e_chown = make_event(103, "chown", "hosts", SYS_chown);
+    stats.on_event(e_chown, "/etc/hosts");
+
+    StatsSnapshot snap = stats.snapshot();
+    assert(snap.total_events == 3);
+    assert(snap.dropped_events == 0);
+    const DeviceStat *hosts = nullptr;
+    for (const auto &d : snap.devices) {
+        if (d.path == "/etc/hosts") {
+            hosts = &d;
+            break;
+        }
+    }
+    assert(hosts != nullptr);
+    assert(hosts->ops == 3);
+    assert(hosts->writes == 1);
+    assert(hosts->unlinks == 0);
+    assert(hosts->renames == 0);
+    assert(hosts->others == 2);
+    std::cout << "test_truncate_chmod_chown_classification passed" << std::endl;
+}
+
 static void test_classification()
 {
     TraceStats stats({"/etc/hosts"});
@@ -861,6 +897,7 @@ int main()
     test_duplicate_monitor_paths_dedup();
     test_root_monitor_path();
     test_copy_file_range_is_write();
+    test_truncate_chmod_chown_classification();
     test_classification();
     test_cmd_full_16_bytes_no_nul();
     test_last_active_ms();
