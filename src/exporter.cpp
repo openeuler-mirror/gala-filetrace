@@ -122,7 +122,7 @@ void PrometheusExporter::evict_series_locked(const std::string& key)
 // dir:/dir4/dir3/dir2/dir1/filename
 std::string PrometheusExporter::get_full_path(const struct event *event) 
 {
-    LOG_INFO("Constructing full path for event with filename: " + std::string(event->filename));
+    LOG_DEBUG("Constructing full path for event with filename: " + std::string(event->filename));
 
     const char *parts[] = {event->dir4, event->dir3, event->dir2, event->dir1, event->filename};
     std::string fullpath;
@@ -140,7 +140,7 @@ std::string PrometheusExporter::get_full_path(const struct event *event)
         fullpath.insert(fullpath.begin(), '/');
     }
 
-    LOG_INFO("Constructed full path: " + fullpath);
+    LOG_DEBUG("Constructed full path: " + fullpath);
     return fullpath;
 }
 
@@ -151,7 +151,7 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
     // must not read past nr_map[].
     const std::string operation = (e.flag >= 0 && e.flag < SYS_NR_MAX)
                                       ? nr_map[e.flag] : "unknown";
-    LOG_INFO("Setting metrics for event with filename: " + std::string(e.filename) + " and operation: " + operation);
+    LOG_DEBUG("Setting metrics for event with filename: " + std::string(e.filename) + " and operation: " + operation);
     std::string filename = std::string(e.filename);
     // PostData passes the same path it publishes in the JSON "file" field
     // (the monitored side of a rename), so the metric label and the event
@@ -175,7 +175,7 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
     
     if (file_access_counter != nullptr) {
         file_access_counter->Increment();
-        LOG_INFO("Incremented file_access_counter");
+        LOG_DEBUG("Incremented file_access_counter");
     }
     
     std::map<std::string, std::string> detailed_labels = base_labels;
@@ -257,7 +257,7 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
 
         gauge_cache_timestamps[series_key] = time_now;
     }
-    LOG_INFO("Updated gauge for PID " + std::to_string(e.pid));
+    LOG_DEBUG("Updated gauge for PID " + std::to_string(e.pid));
 }
 
 void PrometheusExporter::task_gauge_cache_timeout() {
