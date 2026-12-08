@@ -1312,7 +1312,18 @@ std::string PostData::get_loginip_by_username(const std::string& username)
 // Normalize it (keeping root "/") before validation, de-duplication and store.
 static std::string normalize_monitor_path(const std::string &path)
 {
-    std::string result = path;
+    // Collapse runs of '/' as well as trailing ones. get_dir_level() counts
+    // '/' characters, so "/etc//hosts" used to be scored one directory deeper
+    // than "/etc/hosts" and could be rejected by the max_dir_level check even
+    // though both name the same file. Keep the leading '/' (and root "/").
+    std::string result;
+    result.reserve(path.size());
+    for (char c : path) {
+        if (c == '/' && !result.empty() && result.back() == '/') {
+            continue;
+        }
+        result.push_back(c);
+    }
     while (result.size() > 1 && result.back() == '/') {
         result.pop_back();
     }
