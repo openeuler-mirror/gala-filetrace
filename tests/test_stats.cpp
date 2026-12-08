@@ -9,9 +9,10 @@
 #include <vector>
 
 #include "stats.hpp"
+#include "event_path.hpp"
 
 static struct event make_event(unsigned int pid, const char *cmd,
-                               const char *filename, int flag)
+                               const char *path, int flag)
 {
     struct event e;
     memset(&e, 0, sizeof(e));
@@ -19,15 +20,35 @@ static struct event make_event(unsigned int pid, const char *cmd,
     e.ppid = 1;
     e.uid = 1000;
     snprintf(e.cmd, sizeof(e.cmd), "%s", cmd);
-    snprintf(e.filename, sizeof(e.filename), "%s", filename);
+    if (path && path[0] != '\0') {
+        event_set_raw_path(&e, false, path, EVENT_PATH_OK);
+    }
     e.flag = flag;
     return e;
 }
 
+static void append_rev_comp(char *buf, unsigned int &pos, const char *comp)
+{
+    unsigned char len = static_cast<unsigned char>(strlen(comp));
+    buf[pos++] = static_cast<char>(len);
+    memcpy(buf + pos, comp, len);
+    pos += len;
+}
+
 static void test_event_path_rebuild()
 {
-    struct event e = make_event(1, "test", "hosts", SYS_write);
-    snprintf(e.dir1, sizeof(e.dir1), "etc");
+    struct event e;
+    memset(&e, 0, sizeof(e));
+    e.flag = SYS_write;
+    unsigned int pos = 0;
+    append_rev_comp(e.payload, pos, "hosts");
+    append_rev_comp(e.payload, pos, "etc");
+    e.payload_len = pos;
+    e.path.offset = 0;
+    e.path.len = static_cast<unsigned short>(pos);
+    e.path.flags = EVENT_PATH_F_REV_COMPS;
+    e.path.status = EVENT_PATH_OK;
+
     std::string path = TraceStats::event_path(e);
     assert(path == "/etc/hosts");
     std::cout << "test_event_path_rebuild passed" << std::endl;
@@ -35,38 +56,62 @@ static void test_event_path_rebuild()
 
 static void test_event_path_absolute_filename()
 {
-    // rename events carry the absolute destination in filename: it IS
-    // the path and the dir chain must not be prepended
     struct event e = make_event(1, "test", "/tmp/newname", SYS_rename);
-    snprintf(e.dir1, sizeof(e.dir1), "etc");
-    snprintf(e.dir2, sizeof(e.dir2), "log");
     assert(TraceStats::event_path(e) == "/tmp/newname");
     std::cout << "test_event_path_absolute_filename passed" << std::endl;
 }
 
 static void test_event_path_root()
 {
+    // Unset status returns "" so on_event() counts it as dropped
     struct event e = make_event(1, "test", "", SYS_write);
-    snprintf(e.dir1, sizeof(e.dir1), "/");
-    // no path information at all: "" (same as exporter's get_full_path),
-    // so on_event() can count it as dropped
     assert(TraceStats::event_path(e) == "");
+
+    // Explicit non-OK statuses (TRUNCATED, ERROR, OUT_OF_ROOT) also return ""
+    struct event trunc_ev = make_event(1, "test", "/etc/hosts", SYS_write);
+    trunc_ev.path.status = EVENT_PATH_TRUNCATED;
+    assert(TraceStats::event_path(trunc_ev) == "");
+    trunc_ev.path.status = EVENT_PATH_ERROR;
+    assert(TraceStats::event_path(trunc_ev) == "");
+    trunc_ev.path.status = EVENT_PATH_OUT_OF_ROOT;
+    assert(TraceStats::event_path(trunc_ev) == "");
     std::cout << "test_event_path_root passed" << std::endl;
 }
 
 static void test_event_path_empty_and_relative()
 {
-    // completely empty path fields: returns ""
     struct event empty_ev = make_event(1, "test", "", SYS_write);
     assert(TraceStats::event_path(empty_ev) == "");
 
-    // only a relative filename with empty dir1..dir4: prepends '/'
-    struct event rel_ev = make_event(1, "test", "hosts", SYS_write);
-    assert(TraceStats::event_path(rel_ev) == "/hosts");
+    // BASE_REL: reverse base dir ("etc") + relative raw ("hosts") -> "/etc/hosts"
+    struct event rel_ev;
+    memset(&rel_ev, 0, sizeof(rel_ev));
+    rel_ev.flag = SYS_unlinkat;
+    unsigned int pos = 0;
+    append_rev_comp(rel_ev.payload, pos, "etc");
+    unsigned short base_len = static_cast<unsigned short>(pos);
+    const char *rel = "hosts";
+    memcpy(rel_ev.payload + pos, rel, strlen(rel));
+    pos += static_cast<unsigned int>(strlen(rel));
+    rel_ev.payload_len = pos;
+    rel_ev.path.offset = 0;
+    rel_ev.path.base_len = base_len;
+    rel_ev.path.len = static_cast<unsigned short>(pos);
+    rel_ev.path.flags = EVENT_PATH_F_BASE_REL;
+    rel_ev.path.status = EVENT_PATH_OK;
+    assert(TraceStats::event_path(rel_ev) == "/etc/hosts");
 
-    // "/" in dir1 is skipped, relative filename still rebuilds to "/hosts"
-    snprintf(rel_ev.dir1, sizeof(rel_ev.dir1), "/");
-    assert(TraceStats::event_path(rel_ev) == "/hosts");
+    // BASE_REL with root base (base_len == 0) + "hosts" -> "/hosts"
+    struct event root_rel;
+    memset(&root_rel, 0, sizeof(root_rel));
+    memcpy(root_rel.payload, rel, strlen(rel));
+    root_rel.payload_len = static_cast<unsigned int>(strlen(rel));
+    root_rel.path.offset = 0;
+    root_rel.path.base_len = 0;
+    root_rel.path.len = static_cast<unsigned short>(strlen(rel));
+    root_rel.path.flags = EVENT_PATH_F_BASE_REL;
+    root_rel.path.status = EVENT_PATH_OK;
+    assert(TraceStats::event_path(root_rel) == "/hosts");
     std::cout << "test_event_path_empty_and_relative passed" << std::endl;
 }
 
@@ -193,17 +238,15 @@ static void test_truncate_chmod_chown_classification()
 {
     TraceStats stats({"/etc/hosts", "/etc/.env"});
 
-    struct event e_trunc = make_event(101, "truncate", "hosts", SYS_truncate);
-    snprintf(e_trunc.dir1, sizeof(e_trunc.dir1), "etc");
+    struct event e_trunc = make_event(101, "truncate", "/etc/hosts", SYS_truncate);
     assert(TraceStats::event_path(e_trunc) == "/etc/hosts");
     stats.on_event(e_trunc, "/etc/hosts");
 
-    struct event e_chmod = make_event(102, "chmod", ".env", SYS_chmod);
-    snprintf(e_chmod.dir1, sizeof(e_chmod.dir1), "etc");
+    struct event e_chmod = make_event(102, "chmod", "/etc/.env", SYS_chmod);
     assert(TraceStats::event_path(e_chmod) == "/etc/.env");
     stats.on_event(e_chmod, "/etc/hosts");
 
-    struct event e_chown = make_event(103, "chown", "hosts", SYS_chown);
+    struct event e_chown = make_event(103, "chown", "/etc/hosts", SYS_chown);
     stats.on_event(e_chown, "/etc/hosts");
 
     StatsSnapshot snap = stats.snapshot();
@@ -402,12 +445,20 @@ static void test_per_file_budget_with_protected_entries()
 
 static void test_event_path_multi_dir()
 {
-    struct event e = make_event(1, "test", "file.txt", SYS_write);
-    snprintf(e.dir4, sizeof(e.dir4), "dir4");
-    snprintf(e.dir3, sizeof(e.dir3), "dir3");
-    snprintf(e.dir2, sizeof(e.dir2), "dir2");
-    snprintf(e.dir1, sizeof(e.dir1), "dir1");
-    // parts must join outermost-first: dir4/dir3/dir2/dir1/filename
+    struct event e;
+    memset(&e, 0, sizeof(e));
+    e.flag = SYS_write;
+    unsigned int pos = 0;
+    append_rev_comp(e.payload, pos, "file.txt");
+    append_rev_comp(e.payload, pos, "dir1");
+    append_rev_comp(e.payload, pos, "dir2");
+    append_rev_comp(e.payload, pos, "dir3");
+    append_rev_comp(e.payload, pos, "dir4");
+    e.payload_len = pos;
+    e.path.offset = 0;
+    e.path.len = static_cast<unsigned short>(pos);
+    e.path.flags = EVENT_PATH_F_REV_COMPS;
+    e.path.status = EVENT_PATH_OK;
     assert(TraceStats::event_path(e) == "/dir4/dir3/dir2/dir1/file.txt");
     std::cout << "test_event_path_multi_dir passed" << std::endl;
 }
@@ -844,44 +895,30 @@ static void test_match_monitor_path_catch_all()
     assert(TraceStats::match_monitor_path({}, "/tmp/x") == "");
     assert(TraceStats::match_monitor_path(paths, "") == "");
 
-    // A catch-all must not short-circuit the basename fallback: a bare
-    // "/log" belongs to the unique configured path ending in "/log", not to
-    // "/". The old prefix loop returned "/" before the fallback could run.
-    assert(TraceStats::match_monitor_path(paths, "/log") == "/var/log");
-    // When several paths share the basename it stays ambiguous, so the
-    // catch-all legitimately wins again.
+    // Without basename fallback, a root-level "/log" matches "/" catch-all
+    // rather than misattributing to "/var/log".
+    assert(TraceStats::match_monitor_path(paths, "/log") == "/");
     const std::vector<std::string> ambiguous = {"/", "/var/log", "/srv/log"};
     assert(TraceStats::match_monitor_path(ambiguous, "/log") == "/");
-    // A catch-all alone still handles a bare basename.
     assert(TraceStats::match_monitor_path({"/"}, "/log") == "/");
     std::cout << "test_match_monitor_path_catch_all passed" << std::endl;
 }
 
 static void test_match_monitor_path_basename()
 {
-    // write/copy_file_range events may rebuild to a bare "/name": accepted
-    // only when exactly one configured path ends with that suffix
-    assert(TraceStats::match_monitor_path({"/etc/nginx/nginx.conf"}, "/nginx.conf") ==
-           "/etc/nginx/nginx.conf");
+    // Basename fallback is intentionally disabled: "/nginx.conf" and "/hosts"
+    // must never misattribute to "/etc/nginx/nginx.conf" or "/etc/hosts".
+    assert(TraceStats::match_monitor_path({"/etc/nginx/nginx.conf"}, "/nginx.conf") == "");
     assert(TraceStats::match_monitor_path({"/etc/a/x.conf", "/srv/b/x.conf"}, "/x.conf") == "");
-
-    // the fallback only applies to single-component paths
     assert(TraceStats::match_monitor_path({"/a/b/hosts"}, "/b/hosts") == "");
-
-    // single-component suffix must match on a '/' boundary: "/etc/myhosts"
-    // must not match "/hosts", and "/" must not enter basename fallback
     assert(TraceStats::match_monitor_path({"/etc/myhosts"}, "/hosts") == "");
-    assert(TraceStats::match_monitor_path({"/etc/myhosts", "/etc/hosts"}, "/hosts") ==
-           "/etc/hosts");
+    assert(TraceStats::match_monitor_path({"/etc/myhosts", "/etc/hosts"}, "/hosts") == "");
     assert(TraceStats::match_monitor_path({"/etc/hosts"}, "/") == "");
-
-    // empty strings inside paths must be ignored cleanly
     assert(TraceStats::match_monitor_path({""}, "/etc/hosts") == "");
     assert(TraceStats::match_monitor_path({""}, "/hosts") == "");
     assert(TraceStats::match_monitor_path({"", "/etc/hosts", ""}, "/etc/hosts") ==
            "/etc/hosts");
-    assert(TraceStats::match_monitor_path({"", "/etc/hosts", ""}, "/hosts") ==
-           "/etc/hosts");
+    assert(TraceStats::match_monitor_path({"", "/etc/hosts", ""}, "/hosts") == "");
     std::cout << "test_match_monitor_path_basename passed" << std::endl;
 }
 

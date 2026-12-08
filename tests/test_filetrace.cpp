@@ -33,12 +33,26 @@ static struct event make_event(unsigned int pid, const char *cmd, const char *fi
     e.pid = pid;
     e.ppid = 1;
     strncpy(e.cmd, cmd, sizeof(e.cmd) - 1);
-    strncpy(e.filename, filename, sizeof(e.filename) - 1);
-    if (dir1) {
-        strncpy(e.dir1, dir1, sizeof(e.dir1) - 1);
+    std::string full;
+    if (filename && filename[0] == '/') {
+        full = filename;
+    } else {
+        const char *parts[] = {dir2, dir1, filename};
+        for (const char *part : parts) {
+            if (!part || part[0] == '\0' || (part[0] == '/' && part[1] == '\0')) {
+                continue;
+            }
+            if (!full.empty()) {
+                full.push_back('/');
+            }
+            full += part;
+        }
+        if (!full.empty() && full.front() != '/') {
+            full.insert(full.begin(), '/');
+        }
     }
-    if (dir2) {
-        strncpy(e.dir2, dir2, sizeof(e.dir2) - 1);
+    if (!full.empty()) {
+        event_set_raw_path(&e, false, full, EVENT_PATH_OK);
     }
     e.flag = flag;
     e.uid = uid;
@@ -85,21 +99,38 @@ static int run_filetrace_handle_event_tests()
 
     struct event e = make_event(100, "bash", "hosts", "etc", SYS_write, 0, 0);
 
-    // null data is rejected
-    assert(handle_event(nullptr, nullptr, sizeof(struct event)) == -1);
-
-    // null PostData instance is rejected
     PostData *saved = postdata_i;
     postdata_i = nullptr;
     assert(handle_event(nullptr, &e, sizeof(struct event)) == -1);
+    assert(handle_event(nullptr, nullptr, sizeof(struct event)) == -1);
 
-    // undersized event is rejected
+    // malformed or undersized records are skipped (return 0) so ring_buffer__poll
+    // keeps running instead of terminating the tracer
     postdata_i = &post;
-    assert(handle_event(nullptr, &e, sizeof(struct event) - 1) == -1);
+    uint64_t dropped_before = g_invalid_events.load(std::memory_order_relaxed);
+    assert(handle_event(nullptr, nullptr, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e, EVENT_HDR_SIZE - 1) == 0);
+    assert(handle_event(nullptr, &e, EVENT_HDR_SIZE + e.payload_len - 1) == 0);
+    {
+        struct event bad_payload = e;
+        bad_payload.payload_len = EVENT_MAX_PAYLOAD + 1;
+        assert(handle_event(nullptr, &bad_payload, sizeof(struct event)) == 0);
 
-    // verbose + valid: event is only printed, not sent or cached
+        struct event bad_meta = e;
+        bad_meta.path.offset = static_cast<unsigned short>(bad_meta.payload_len);
+        bad_meta.path.len = 1;
+        assert(handle_event(nullptr, &bad_meta, sizeof(struct event)) == 0);
+
+        struct event bad_base = e;
+        bad_base.path.base_len = static_cast<unsigned short>(bad_base.path.len + 1);
+        assert(handle_event(nullptr, &bad_base, sizeof(struct event)) == 0);
+    }
+    assert(g_invalid_events.load(std::memory_order_relaxed) == dropped_before + 6);
+    assert(post.get_events_from_queue(10).size() == 0);
+
+    // variable-length record matching exact EVENT_HDR_SIZE + payload_len is accepted
     post.verbose = true;
-    assert(handle_event(nullptr, &e, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e, EVENT_HDR_SIZE + e.payload_len) == 0);
     {
         auto arr = post.get_events_from_queue(10);
         assert(arr.is_array());
@@ -129,13 +160,15 @@ static int run_filetrace_handle_event_tests()
     // non-verbose valid SYS_renameat2: matched through the rebuilt (absolute)
     // destination path and cached
     struct event ren = make_event(300, "mv", "/etc/hosts", nullptr, SYS_renameat2, 0, 0);
-    assert(handle_event(nullptr, &ren, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &ren, EVENT_HDR_SIZE + ren.payload_len) == 0);
     {
         auto arr = post.get_events_from_queue(10);
         assert(arr.is_array());
         assert(arr.size() == 1);
         assert(arr[0]["pid"] == 300);
+        assert(arr[0]["file"] == "/etc/hosts");
         assert(arr[0]["filename"] == "/etc/hosts");
+        assert(arr[0]["dir1"] == "");
     }
 
     // non-verbose valid SYS_truncate, SYS_chmod (on dotfile), SYS_chown
@@ -175,9 +208,14 @@ static int run_filetrace_tui_stats_tests()
 
     struct event e_hosts = make_event(401, "vim", "hosts", "etc", SYS_write, 0, 0);
 
-    // Null data and undersized buffer are still rejected in TUI mode
-    assert(handle_event(nullptr, nullptr, sizeof(struct event)) == -1);
-    assert(handle_event(nullptr, &e_hosts, sizeof(struct event) - 1) == -1);
+    assert(handle_event(nullptr, nullptr, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e_hosts, EVENT_HDR_SIZE - 1) == 0);
+    assert(handle_event(nullptr, &e_hosts, EVENT_HDR_SIZE + e_hosts.payload_len - 1) == 0);
+    {
+        StatsSnapshot snap = stats.snapshot();
+        assert(snap.total_events == 0);
+        assert(snap.dropped_events == 0);
+    }
 
     // Event under /etc attributes to /etc
     assert(handle_event(nullptr, &e_hosts, sizeof(struct event)) == 0);
@@ -222,26 +260,27 @@ static int run_filetrace_tui_stats_tests()
         assert(nginx_dev != nullptr && nginx_dev->ops == 2 && nginx_dev->renames == 1);
     }
 
-    // Basename-only event uniquely matching /var/log/app.log
-    struct event e_base = make_event(404, "logger", "app.log", nullptr, SYS_write, 0, 0);
-    assert(handle_event(nullptr, &e_base, sizeof(struct event)) == 0);
+    // Single-component path "/app.log" must NOT misattribute to /var/log/app.log
+    // (basename fallback removed to prevent truncated/root-level false positives)
+    struct event e_base = make_event(404, "logger", "/app.log", nullptr, SYS_write, 0, 0);
+    assert(handle_event(nullptr, &e_base, EVENT_HDR_SIZE + e_base.payload_len) == 0);
     {
         StatsSnapshot snap = stats.snapshot();
-        assert(snap.total_events == 4);
-        assert(snap.dropped_events == 0);
+        assert(snap.total_events == 3);
+        assert(snap.dropped_events == 1);
         const DeviceStat *app_dev = find_device(snap, "/var/log/app.log");
-        assert(app_dev != nullptr && app_dev->ops == 1 && app_dev->writes == 1);
+        assert(app_dev != nullptr && app_dev->ops == 0);
     }
 
     // Unmatched paths (unrelated path and component-boundary prefix trap) count as dropped
     struct event e_unmatched1 = make_event(405, "cat", "other", "tmp", SYS_NR_MAX, 0, 0);
     struct event e_unmatched2 = make_event(406, "cat", "hosts", "etcetera", SYS_NR_MAX, 0, 0);
-    assert(handle_event(nullptr, &e_unmatched1, sizeof(struct event)) == 0);
-    assert(handle_event(nullptr, &e_unmatched2, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e_unmatched1, EVENT_HDR_SIZE + e_unmatched1.payload_len) == 0);
+    assert(handle_event(nullptr, &e_unmatched2, EVENT_HDR_SIZE + e_unmatched2.payload_len) == 0);
     {
         StatsSnapshot snap = stats.snapshot();
-        assert(snap.total_events == 4);
-        assert(snap.dropped_events == 2);
+        assert(snap.total_events == 3);
+        assert(snap.dropped_events == 3);
         assert(find_device(snap, "/tmp/other") == nullptr);
         assert(find_device(snap, "/etcetera/hosts") == nullptr);
         assert(find_proc(snap, 405) == nullptr);
@@ -250,24 +289,24 @@ static int run_filetrace_tui_stats_tests()
 
     // Unrebuildable (empty path) event also counts as dropped
     struct event e_empty = make_event(407, "cat", "", nullptr, SYS_write, 0, 0);
-    assert(handle_event(nullptr, &e_empty, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e_empty, EVENT_HDR_SIZE + e_empty.payload_len) == 0);
     {
         StatsSnapshot snap = stats.snapshot();
-        assert(snap.total_events == 4);
-        assert(snap.dropped_events == 3);
+        assert(snap.total_events == 3);
+        assert(snap.dropped_events == 4);
     }
 
     // SYS_truncate -> writes, SYS_chmod & SYS_chown -> others in TUI mode
     struct event e_trunc = make_event(408, "truncate", "hosts", "etc", SYS_truncate, 0, 0);
     struct event e_chmod = make_event(409, "chmod", "nginx.conf", "nginx", SYS_chmod, 0, 0, "etc");
     struct event e_chown = make_event(410, "chown", "nginx.conf", "nginx", SYS_chown, 0, 0, "etc");
-    assert(handle_event(nullptr, &e_trunc, sizeof(struct event)) == 0);
-    assert(handle_event(nullptr, &e_chmod, sizeof(struct event)) == 0);
-    assert(handle_event(nullptr, &e_chown, sizeof(struct event)) == 0);
+    assert(handle_event(nullptr, &e_trunc, EVENT_HDR_SIZE + e_trunc.payload_len) == 0);
+    assert(handle_event(nullptr, &e_chmod, EVENT_HDR_SIZE + e_chmod.payload_len) == 0);
+    assert(handle_event(nullptr, &e_chown, EVENT_HDR_SIZE + e_chown.payload_len) == 0);
     {
         StatsSnapshot snap = stats.snapshot();
-        assert(snap.total_events == 7);
-        assert(snap.dropped_events == 3);
+        assert(snap.total_events == 6);
+        assert(snap.dropped_events == 4);
         const DeviceStat *etc_dev = find_device(snap, "/etc");
         const DeviceStat *nginx_dev = find_device(snap, "/etc/nginx");
         assert(etc_dev != nullptr && etc_dev->ops == 2 && etc_dev->writes == 2);
@@ -317,26 +356,14 @@ static int run_filetrace_kernel_version_tests()
 
 static int run_filetrace_notify_probe_tests()
 {
-    std::cout << "Running filetrace choose_notify_change_probe unit tests..." << std::endl;
+    std::cout << "Running filetrace choose_path_attr_probe unit tests..." << std::endl;
 
-    // BTF 3 params always selects kprobe v1 regardless of reported kernel version
-    assert(choose_notify_change_probe(3, false) == NotifyProbe::KprobeV1);
-    assert(choose_notify_change_probe(3, true) == NotifyProbe::KprobeV1);
+    assert(choose_path_attr_probe(true, true) == PathAttrProbe::Fentry);
+    assert(choose_path_attr_probe(true, false) == PathAttrProbe::Kprobe);
+    assert(choose_path_attr_probe(false, true) == PathAttrProbe::None);
+    assert(choose_path_attr_probe(false, false) == PathAttrProbe::None);
 
-    // BTF 4 params uses fentry on >= 6.6 and kprobe v2 on older kernels (incl. backports)
-    assert(choose_notify_change_probe(4, true) == NotifyProbe::Fentry);
-    assert(choose_notify_change_probe(4, false) == NotifyProbe::KprobeV2);
-
-    // Unknown or missing BTF (<= 0 or unsupported count) fails closed instead of guessing
-    assert(choose_notify_change_probe(-1, true) == NotifyProbe::None);
-    assert(choose_notify_change_probe(-1, false) == NotifyProbe::None);
-    assert(choose_notify_change_probe(0, true) == NotifyProbe::None);
-    assert(choose_notify_change_probe(0, false) == NotifyProbe::None);
-    assert(choose_notify_change_probe(1, false) == NotifyProbe::None);
-    assert(choose_notify_change_probe(2, true) == NotifyProbe::None);
-    assert(choose_notify_change_probe(5, true) == NotifyProbe::None);
-
-    std::cout << "All filetrace choose_notify_change_probe unit tests passed." << std::endl;
+    std::cout << "All filetrace choose_path_attr_probe unit tests passed." << std::endl;
     return 0;
 }
 

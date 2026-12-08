@@ -1,4 +1,5 @@
 #include "stats.hpp"
+#include "event_path.hpp"
 
 #include <sys/time.h>
 #include <algorithm>
@@ -142,33 +143,7 @@ uint64_t TraceStats::now_ms()
 
 std::string TraceStats::event_path(const struct event &e)
 {
-    // rename/renameat events carry the absolute destination in filename;
-    // when it is already absolute, it IS the path and the dir chain
-    // (which describes the source directory) must not be prepended
-    if (e.filename[0] == '/') {
-        return std::string(e.filename);
-    }
-    std::string fullpath;
-    // dirs + filename are fixed-size arrays; one reservation avoids
-    // repeated reallocation while appending
-    fullpath.reserve(sizeof(e.dir4) + sizeof(e.dir3) + sizeof(e.dir2) +
-                     sizeof(e.dir1) + sizeof(e.filename) + 4);
-    const char *parts[] = {e.dir4, e.dir3, e.dir2, e.dir1, e.filename};
-    for (const char *part : parts) {
-        if (part[0] == '\0' || (part[0] == '/' && part[1] == '\0')) {
-            continue;
-        }
-        if (!fullpath.empty()) {
-            fullpath.push_back('/');
-        }
-        fullpath += part;
-    }
-    if (!fullpath.empty() && fullpath.front() != '/') {
-        fullpath.insert(fullpath.begin(), '/');
-    }
-    // no path information at all: return "" (same as exporter's
-    // get_full_path); on_event() counts such events as dropped
-    return fullpath;
+    return event_primary_path(&e);
 }
 
 std::string TraceStats::match_monitor_path(const std::vector<std::string> &paths,
@@ -189,9 +164,6 @@ std::string TraceStats::match_monitor_path(const std::vector<std::string> &paths
         if (p.empty()) {
             continue;
         }
-        // "/" is the catch-all: remember it, but do not let it win here.
-        // Otherwise it would short-circuit the basename fallback below even
-        // when a specific configured path ends with this basename.
         if (p == "/") {
             has_catch_all = true;
             continue;
@@ -209,29 +181,6 @@ std::string TraceStats::match_monitor_path(const std::vector<std::string> &paths
     if (!matched.empty()) {
         return matched;
     }
-
-    // write/copy_file_range events may only carry the basename: the
-    // rebuilt path is then "/name" (a single component). Accept it only
-    // when EXACTLY ONE configured monitor path ends with that suffix --
-    // with several candidates the event could be attributed to the wrong
-    // monitored file, so it is dropped instead (the leading '/' in the
-    // suffix already guarantees a component boundary).
-    if (full_path.size() > 1 && full_path.find('/', 1) == std::string::npos) {
-        const std::string *candidate = nullptr;
-        int hits = 0;
-        for (const auto &p : paths) {
-            if (p.size() > full_path.size() &&
-                p.compare(p.size() - full_path.size(), full_path.size(), full_path) == 0) {
-                hits++;
-                candidate = &p;
-            }
-        }
-        if (hits == 1) {
-            return *candidate;
-        }
-    }
-    // No specific match (and no unambiguous basename match): the catch-all
-    // "/" wins only now that every more specific rule has been tried.
     if (has_catch_all) {
         return "/";
     }

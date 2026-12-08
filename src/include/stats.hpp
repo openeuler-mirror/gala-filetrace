@@ -143,7 +143,7 @@ public:
     // constructor returns, so it needs no lock.
     size_t ignored_monitor_paths() const { return ignored_monitor_paths_; }
 
-    // Build the full path "dir4/dir3/dir2/dir1/filename" from an event.
+    // Decode the primary full path from an event (empty if status != EVENT_PATH_OK).
     // Pure path reconstruction: the result is NOT matched against the
     // configured monitor paths here. The caller decides whether the
     // event is monitored; on_event() counts non-matching paths under
@@ -155,10 +155,7 @@ public:
     // configured path, not to the first one in config order: with nested
     // configs such as "/etc" and "/etc/nginx", an event below
     // "/etc/nginx" belongs to "/etc/nginx". "/" is the catch-all and only
-    // wins when nothing more specific matches. Events that carry nothing
-    // but a basename rebuild to "/name" (see event_path()); such a path is
-    // accepted only when exactly one configured path ends with "/name",
-    // otherwise it is ambiguous and "" is returned. A match must sit on a
+    // wins when nothing more specific matches. A match must sit on a
     // path component boundary ("/etc" does not match "/etcetera").
     static std::string match_monitor_path(const std::vector<std::string> &paths,
                                           const std::string &full_path);

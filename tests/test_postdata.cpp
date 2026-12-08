@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include <nlohmann/json.hpp>
 #include "post.hpp"
+#include "event_path.hpp"
 #include "filetrace.h"
 #include "logger.hpp"
 
@@ -178,10 +179,7 @@ int main()
     // get_full_path
     struct event e;
     memset(&e, 0, sizeof(e));
-    strncpy(e.dir1, "c", sizeof(e.dir1)-1);
-    strncpy(e.dir2, "b", sizeof(e.dir2)-1);
-    strncpy(e.dir3, "a", sizeof(e.dir3)-1);
-    strncpy(e.filename, "file", sizeof(e.filename)-1);
+    event_set_raw_path(&e, false, "/a/b/c/file");
     std::string full = p.get_full_path(&e);
     assert(full == "/a/b/c/file");
 
@@ -224,31 +222,36 @@ int main()
     // reuse filename and dirs from above
     assert(p.is_valid_event(e) == true);
 
-    // copy_file_range events carry only the basename in filename and rebuild
-    // the path from dir1..dir4, so they must be matched against the full path.
-    // Comparing the bare basename with an absolute conf_list entry silently
-    // dropped every cp event.
+    // copy_file_range events carry the full decoded path
     struct event cfr{};
     cfr.pid = 100;
     cfr.flag = SYS_copy_file_range;
-    strncpy(cfr.dir1, "etc", sizeof(cfr.dir1) - 1);
-    strncpy(cfr.filename, "hosts", sizeof(cfr.filename) - 1);
+    event_set_raw_path(&cfr, false, "/etc/hosts");
 
     p.conf_list = {"/etc/hosts"};
     assert(p.is_valid_event(cfr) == true);
 
-    // a copy destination outside the monitored list must still be rejected
-    strncpy(cfr.filename, "shadow", sizeof(cfr.filename) - 1);
+    // non-OK path statuses must never match
+    cfr.path.status = EVENT_PATH_TRUNCATED;
     assert(p.is_valid_event(cfr) == false);
-    strncpy(cfr.filename, "hosts", sizeof(cfr.filename) - 1);
+    cfr.path.status = EVENT_PATH_OUT_OF_ROOT;
+    assert(p.is_valid_event(cfr) == false);
+    cfr.path.status = EVENT_PATH_ERROR;
+    assert(p.is_valid_event(cfr) == false);
+    cfr.path.status = EVENT_PATH_OK;
 
-    // unlinkat is matched against the rebuilt path as well, so a relative
-    // pathname must be reported as the full path too
+    // a copy destination outside the monitored list must still be rejected
+    struct event cfr_other{};
+    cfr_other.pid = 100;
+    cfr_other.flag = SYS_copy_file_range;
+    event_set_raw_path(&cfr_other, false, "/etc/shadow");
+    assert(p.is_valid_event(cfr_other) == false);
+
+    // unlinkat is matched against the rebuilt path as well
     struct event unl{};
     unl.pid = 100;
     unl.flag = SYS_unlinkat;
-    strncpy(unl.dir1, "etc", sizeof(unl.dir1) - 1);
-    strncpy(unl.filename, "hosts", sizeof(unl.filename) - 1);
+    event_set_raw_path(&unl, false, "/etc/hosts");
     assert(p.is_valid_event(unl) == true);
     json unl_reported = json::parse(p.convert_to_string(unl));
     assert(unl_reported["file"].get<std::string>() == "/etc/hosts");
@@ -271,18 +274,24 @@ int main()
             ev.pid = 100;
             ev.flag = sc;
             strncpy(ev.cmd, "sh", sizeof(ev.cmd) - 1);
-            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
 
-            // Empty filename -> filtered out
-            ev.filename[0] = '\0';
+            // Empty/unset path -> filtered out
             assert(pf.is_valid_event(ev) == false);
 
             // Dotfile -> filtered out
-            strncpy(ev.filename, ".hidden", sizeof(ev.filename) - 1);
+            memset(&ev, 0, sizeof(ev));
+            ev.pid = 100;
+            ev.flag = sc;
+            strncpy(ev.cmd, "sh", sizeof(ev.cmd) - 1);
+            event_set_raw_path(&ev, false, "/etc/.hidden");
             assert(pf.is_valid_event(ev) == false);
 
             // Normal monitored filename -> accepted
-            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
+            memset(&ev, 0, sizeof(ev));
+            ev.pid = 100;
+            ev.flag = sc;
+            strncpy(ev.cmd, "sh", sizeof(ev.cmd) - 1);
+            event_set_raw_path(&ev, false, "/etc/hosts");
             assert(pf.is_valid_event(ev) == true);
         }
         std::cout << "  PASS: is_valid_event filters empty and dotfile names for SYS_unlinkat/SYS_write" << std::endl;
@@ -307,26 +316,31 @@ int main()
             {SYS_chown, "sys_enter_chown"},
         };
 
-        for (const auto &c : cases) {
+        auto make_attr = [](int flag, const std::string &path, unsigned int pid = 200, const char *cmd = "chmod") {
             struct event ev{};
-            ev.pid = 200;
+            ev.pid = pid;
             ev.ppid = 1;
-            ev.flag = c.flag;
-            strncpy(ev.cmd, "chmod", sizeof(ev.cmd) - 1);
-            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
+            ev.flag = flag;
+            strncpy(ev.cmd, cmd, sizeof(ev.cmd) - 1);
+            if (!path.empty()) {
+                event_set_raw_path(&ev, false, path);
+            }
+            return ev;
+        };
 
+        for (const auto &c : cases) {
             // Normal monitored file
-            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
+            struct event ev = make_attr(c.flag, "/etc/hosts");
             assert(attr_pd.is_valid_event(ev) == true);
             assert(attr_pd.get_reported_path(&ev) == "/etc/hosts");
 
             // Monitored directory
-            strncpy(ev.filename, "nginx", sizeof(ev.filename) - 1);
+            ev = make_attr(c.flag, "/etc/nginx");
             assert(attr_pd.is_valid_event(ev) == true);
             assert(attr_pd.get_reported_path(&ev) == "/etc/nginx");
 
             // Explicitly monitored dotfile
-            strncpy(ev.filename, ".env", sizeof(ev.filename) - 1);
+            ev = make_attr(c.flag, "/etc/.env");
             assert(attr_pd.is_valid_event(ev) == true);
             assert(attr_pd.get_reported_path(&ev) == "/etc/.env");
             json parsed = json::parse(attr_pd.convert_to_string(ev));
@@ -334,39 +348,38 @@ int main()
             assert(parsed["syscall"].get<std::string>() == c.syscall);
             assert(parsed["file"].get<std::string>() == "/etc/.env");
 
-            // cache_event stores flag, syscall, and filename
+            // cache_event stores flag, syscall, file, and filename
             attr_pd.cache_event(&ev);
             auto cached = attr_pd.get_events_from_queue(10);
             assert(cached.size() == 1);
             assert(cached[0]["flag"].get<int>() == c.flag);
             assert(cached[0]["syscall"].get<std::string>() == c.syscall);
+            assert(cached[0]["file"].get<std::string>() == "/etc/.env");
             assert(cached[0]["filename"].get<std::string>() == ".env");
+            assert(cached[0]["dir1"].get<std::string>() == "etc");
+            assert(cached[0]["dir2"].get<std::string>().empty());
+            assert(cached[0]["dir3"].get<std::string>().empty());
+            assert(cached[0]["dir4"].get<std::string>().empty());
 
             // Explicitly monitored dotdir
-            memset(ev.dir1, 0, sizeof(ev.dir1));
-            strncpy(ev.dir1, "root", sizeof(ev.dir1) - 1);
-            strncpy(ev.filename, ".ssh", sizeof(ev.filename) - 1);
+            ev = make_attr(c.flag, "/root/.ssh");
             assert(attr_pd.is_valid_event(ev) == true);
             assert(attr_pd.get_reported_path(&ev) == "/root/.ssh");
 
             // Unmonitored dotfile and unmonitored regular file -> rejected
-            memset(ev.dir1, 0, sizeof(ev.dir1));
-            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
-            strncpy(ev.filename, ".unmonitored", sizeof(ev.filename) - 1);
+            ev = make_attr(c.flag, "/etc/.unmonitored");
             assert(attr_pd.is_valid_event(ev) == false);
-            strncpy(ev.filename, "shadow", sizeof(ev.filename) - 1);
+            ev = make_attr(c.flag, "/etc/shadow");
             assert(attr_pd.is_valid_event(ev) == false);
 
-            // Empty leaf filename -> rejected even though /etc is monitored
-            ev.filename[0] = '\0';
+            // Empty/unset path -> rejected
+            ev = make_attr(c.flag, "");
             assert(attr_pd.is_valid_event(ev) == false);
 
             // pid == 0 and skipped process -> rejected
-            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
-            ev.pid = 0;
+            ev = make_attr(c.flag, "/etc/hosts", 0, "chmod");
             assert(attr_pd.is_valid_event(ev) == false);
-            ev.pid = 200;
-            strncpy(ev.cmd, "skipme", sizeof(ev.cmd) - 1);
+            ev = make_attr(c.flag, "/etc/hosts", 200, "skipme");
             assert(attr_pd.is_valid_event(ev) == false);
         }
         std::cout << "  PASS: SYS_truncate/SYS_chmod/SYS_chown validation, serialization, and caching" << std::endl;
@@ -394,60 +407,51 @@ int main()
         p.conf_list = {"/etc/hosts", "/data/app.conf"};
         p.skip_processes.clear();
 
+        auto make_ren = [](int rf, const std::string &newp, const std::string &oldp) {
+            struct event r{};
+            r.pid = 100;
+            r.uid = 0;
+            r.gid = 0;
+            r.i_ino = 1001;
+            r.flag = rf;
+            strncpy(r.cmd, "mv", sizeof(r.cmd) - 1);
+            if (!newp.empty()) {
+                event_set_raw_path(&r, false, newp);
+            }
+            if (!oldp.empty()) {
+                event_set_raw_path(&r, true, oldp);
+            }
+            return r;
+        };
+
         for (int rf : rename_flags) {
-            struct event ren{};
-            ren.pid = 100;
-            ren.uid = 0;
-            ren.gid = 0;
-            ren.i_ino = 1001;
-            ren.flag = rf;
-            strncpy(ren.cmd, "mv", sizeof(ren.cmd) - 1);
-            strncpy(ren.filename, "/etc/hosts", sizeof(ren.filename) - 1);
-            strncpy(ren.oldfilename, "/tmp/hosts.tmp", sizeof(ren.oldfilename) - 1);
-            // Absolute pathnames carry their own path; the BPF side only fills
-            // the dir chains for relative ones, so no dir fields are set here.
+            struct event ren = make_ren(rf, "/etc/hosts", "/tmp/hosts.tmp");
 
             // 1. Legal monitored destination
             assert(p.is_valid_event(ren) == true);
 
             // Another legal path in conf_list
-            strncpy(ren.filename, "/data/app.conf", sizeof(ren.filename) - 1);
+            ren = make_ren(rf, "/data/app.conf", "/tmp/hosts.tmp");
             assert(p.is_valid_event(ren) == true);
 
             // 2. Legal monitored source: moving a monitored file away
-            strncpy(ren.filename, "/tmp/hosts.bak", sizeof(ren.filename) - 1);
-            strncpy(ren.oldfilename, "/etc/hosts", sizeof(ren.oldfilename) - 1);
+            ren = make_ren(rf, "/tmp/hosts.bak", "/etc/hosts");
             assert(p.is_valid_event(ren) == true);
 
             // Illegal filtering: neither side is monitored
-            strncpy(ren.oldfilename, "/tmp/hosts.tmp", sizeof(ren.oldfilename) - 1);
+            ren = make_ren(rf, "/tmp/hosts.bak", "/tmp/hosts.tmp");
             assert(p.is_valid_event(ren) == false);
 
-            // Relative destination is rebuilt from dir1..dir4
-            strncpy(ren.filename, "hosts", sizeof(ren.filename) - 1);
-            strncpy(ren.dir1, "etc", sizeof(ren.dir1) - 1);
-            assert(p.is_valid_event(ren) == true);
-
-            // Relative source is rebuilt from odir1..odir4
-            memset(ren.dir1, 0, sizeof(ren.dir1));
-            strncpy(ren.filename, "/tmp/hosts.bak", sizeof(ren.filename) - 1);
-            strncpy(ren.oldfilename, "hosts", sizeof(ren.oldfilename) - 1);
-            strncpy(ren.odir1, "etc", sizeof(ren.odir1) - 1);
-            assert(p.is_valid_event(ren) == true);
-            memset(ren.odir1, 0, sizeof(ren.odir1));
-
-            // Illegal filtering: empty filename
-            memset(ren.filename, 0, sizeof(ren.filename));
+            // Illegal filtering: empty / non-matching dot paths
+            ren = make_ren(rf, "", "/tmp/hosts.tmp");
             assert(p.is_valid_event(ren) == false);
-
-            // Illegal filtering: starts with '.'
-            strncpy(ren.filename, ".hosts", sizeof(ren.filename) - 1);
+            ren = make_ren(rf, ".hosts", "/tmp/hosts.tmp");
             assert(p.is_valid_event(ren) == false);
-            strncpy(ren.filename, "./etc/hosts", sizeof(ren.filename) - 1);
+            ren = make_ren(rf, "./etc/hosts", "/tmp/hosts.tmp");
             assert(p.is_valid_event(ren) == false);
 
             // Illegal filtering: invalid PID
-            strncpy(ren.filename, "/etc/hosts", sizeof(ren.filename) - 1);
+            ren = make_ren(rf, "/etc/hosts", "/tmp/hosts.tmp");
             ren.pid = 0;
             assert(p.is_valid_event(ren) == false);
             ren.pid = 100;
@@ -459,16 +463,7 @@ int main()
             assert(p.is_valid_event(ren) == true);
 
             // 3. Reporting JSON fields correctness via convert_to_string
-            // Reset fields for JSON serialization test
-            strncpy(ren.filename, "/etc/hosts", sizeof(ren.filename) - 1);
-            strncpy(ren.oldfilename, "/tmp/hosts.tmp", sizeof(ren.oldfilename) - 1);
-            memset(ren.dir1, 0, sizeof(ren.dir1));
-            memset(ren.dir2, 0, sizeof(ren.dir2));
-            memset(ren.odir1, 0, sizeof(ren.odir1));
-
             json ren_json = json::parse(p.convert_to_string(ren));
-            // The monitored destination is reported under "file"; the source
-            // is kept under "old_file".
             assert(ren_json["file"].get<std::string>() == "/etc/hosts");
             assert(ren_json["old_file"].get<std::string>() == "/tmp/hosts.tmp");
             assert(ren_json["flag"].get<int>() == rf);
@@ -479,19 +474,17 @@ int main()
 
             // Moving a monitored file away: the monitored source becomes
             // "file" and "old_file" carries the same path.
-            strncpy(ren.filename, "/tmp/hosts.bak", sizeof(ren.filename) - 1);
-            strncpy(ren.oldfilename, "/etc/hosts", sizeof(ren.oldfilename) - 1);
-            json mv_away = json::parse(p.convert_to_string(ren));
+            struct event mv_away_ev = make_ren(rf, "/tmp/hosts.bak", "/etc/hosts");
+            json mv_away = json::parse(p.convert_to_string(mv_away_ev));
             assert(mv_away["file"].get<std::string>() == "/etc/hosts");
             assert(mv_away["old_file"].get<std::string>() == "/etc/hosts");
 
-            // Contrast with SYS_write: write has no source side and reports
-            // get_full_path(&e) only.
-            struct event wr = ren;
+            // Contrast with SYS_write: write has no source side
+            struct event wr{};
+            wr.pid = 100;
             wr.flag = SYS_write;
-            strncpy(wr.filename, "/etc/hosts", sizeof(wr.filename) - 1);
-            memset(wr.dir1, 0, sizeof(wr.dir1));
-            memset(wr.dir2, 0, sizeof(wr.dir2));
+            strncpy(wr.cmd, "mv", sizeof(wr.cmd) - 1);
+            event_set_raw_path(&wr, false, "/etc/hosts");
             json wr_json = json::parse(p.convert_to_string(wr));
             assert(wr_json["file"].get<std::string>() == "/etc/hosts");
             assert(wr_json.find("old_file") == wr_json.end());
@@ -499,25 +492,18 @@ int main()
 
         // "mv /etc/hosts ." targets the current directory: the dotfile/
         // directory destination must not hide the monitored source.
-        struct event mv_dot{};
-        mv_dot.pid = 100;
-        mv_dot.flag = SYS_renameat2;
-        strncpy(mv_dot.filename, ".", sizeof(mv_dot.filename) - 1);
-        strncpy(mv_dot.oldfilename, "/etc/hosts", sizeof(mv_dot.oldfilename) - 1);
+        struct event mv_dot = make_ren(SYS_renameat2, ".", "/etc/hosts");
         assert(p.is_valid_event(mv_dot) == true);
         json mv_dot_json = json::parse(p.convert_to_string(mv_dot));
         assert(mv_dot_json["file"].get<std::string>() == "/etc/hosts");
         assert(mv_dot_json["old_file"].get<std::string>() == "/etc/hosts");
     }
 
-    // get_old_full_path mirrors get_full_path on the odir fields
+    // get_old_full_path decodes old_path
     {
         PostData pc;
         struct event rn{};
-        strncpy(rn.odir1, "c", sizeof(rn.odir1) - 1);
-        strncpy(rn.odir2, "b", sizeof(rn.odir2) - 1);
-        strncpy(rn.odir3, "a", sizeof(rn.odir3) - 1);
-        strncpy(rn.oldfilename, "oldfile", sizeof(rn.oldfilename) - 1);
+        event_set_raw_path(&rn, true, "/a/b/c/oldfile");
         assert(pc.get_old_full_path(&rn) == "/a/b/c/oldfile");
     }
 
@@ -530,9 +516,8 @@ int main()
         struct event mvaway{};
         mvaway.pid = 100;
         mvaway.flag = SYS_renameat2;
-        strncpy(mvaway.odir1, "etc", sizeof(mvaway.odir1) - 1);
-        strncpy(mvaway.oldfilename, "hosts", sizeof(mvaway.oldfilename) - 1);
-        strncpy(mvaway.filename, "/tmp/x", sizeof(mvaway.filename) - 1);
+        event_set_raw_path(&mvaway, false, "/tmp/x");
+        event_set_raw_path(&mvaway, true, "/etc/hosts");
         assert(pc.is_valid_event(mvaway) == true);
 
         json reported = json::parse(pc.convert_to_string(mvaway));
@@ -549,9 +534,8 @@ int main()
         struct event mvonto{};
         mvonto.pid = 100;
         mvonto.flag = SYS_renameat2;
-        strncpy(mvonto.dir1, "etc", sizeof(mvonto.dir1) - 1);
-        strncpy(mvonto.filename, "hosts", sizeof(mvonto.filename) - 1);
-        strncpy(mvonto.oldfilename, "/tmp/y", sizeof(mvonto.oldfilename) - 1);
+        event_set_raw_path(&mvonto, false, "/etc/hosts");
+        event_set_raw_path(&mvonto, true, "/tmp/y");
         assert(pc.is_valid_event(mvonto) == true);
 
         json reported = json::parse(pc.convert_to_string(mvonto));
@@ -567,8 +551,8 @@ int main()
         struct event mvnone{};
         mvnone.pid = 100;
         mvnone.flag = SYS_renameat2;
-        strncpy(mvnone.filename, "/tmp/b", sizeof(mvnone.filename) - 1);
-        strncpy(mvnone.oldfilename, "/tmp/y", sizeof(mvnone.oldfilename) - 1);
+        event_set_raw_path(&mvnone, false, "/tmp/b");
+        event_set_raw_path(&mvnone, true, "/tmp/y");
         assert(pc.is_valid_event(mvnone) == false);
     }
 
@@ -600,8 +584,7 @@ int main()
         accepted.pid = 1;
         accepted.flag = SYS_write;
         strncpy(accepted.cmd, "writer", sizeof(accepted.cmd) - 1);
-        strncpy(accepted.dir1, "etc", sizeof(accepted.dir1) - 1);
-        strncpy(accepted.filename, "hosts", sizeof(accepted.filename) - 1);
+        event_set_raw_path(&accepted, false, "/etc/hosts");
 
         json sentinel = {{"filename", "hosts"}};
         for (bool verbose : {false, true}) {
@@ -610,8 +593,11 @@ int main()
             std::ostringstream rejected_output;
             auto *original = std::cout.rdbuf(rejected_output.rdbuf());
 
-            struct event unrelated = accepted;
-            strncpy(unrelated.filename, "shadow", sizeof(unrelated.filename) - 1);
+            struct event unrelated{};
+            unrelated.pid = 1;
+            unrelated.flag = SYS_write;
+            strncpy(unrelated.cmd, "writer", sizeof(unrelated.cmd) - 1);
+            event_set_raw_path(&unrelated, false, "/etc/shadow");
             assert(dispatch.process_event(unrelated) == 0);
 
             // SYS_rename* targeting an unmonitored path must also be rejected
@@ -620,7 +606,7 @@ int main()
                 ren_unrelated.pid = 1;
                 ren_unrelated.flag = rf;
                 strncpy(ren_unrelated.cmd, "renamer", sizeof(ren_unrelated.cmd) - 1);
-                strncpy(ren_unrelated.filename, "/etc/shadow", sizeof(ren_unrelated.filename) - 1);
+                event_set_raw_path(&ren_unrelated, false, "/etc/shadow");
                 assert(dispatch.process_event(ren_unrelated) == 0);
             }
 
@@ -644,7 +630,7 @@ int main()
         auto *original = std::cout.rdbuf(printed.rdbuf());
         assert(dispatch.process_event(accepted) == 0);
         std::cout.rdbuf(original);
-        assert(printed.str().find("Filename: hosts") != std::string::npos);
+        assert(printed.str().find("File: /etc/hosts") != std::string::npos);
         assert(dispatch.get_events_from_queue(10).empty());
 
         // Normal mode still caches accepted events when publishing is disabled.
@@ -653,19 +639,33 @@ int main()
         assert(dispatch.process_event(accepted) == 0);
         auto cached = dispatch.get_events_from_queue(10);
         assert(cached.size() == 1);
+        assert(cached[0]["file"] == "/etc/hosts");
         assert(cached[0]["filename"] == "hosts");
+        assert(cached[0]["dir1"] == "etc");
+        assert(cached[0]["dir2"] == "");
+        assert(cached[0]["dir3"] == "");
+        assert(cached[0]["dir4"] == "");
 
-        // Normal mode also caches accepted SYS_rename* events
+        // Normal mode also caches accepted SYS_rename* events with legacy
+        // filename/oldfilename semantics preserved for absolute paths.
         for (int rf : {SYS_rename, SYS_renameat, SYS_renameat2}) {
             struct event ren_accepted{};
             ren_accepted.pid = 2;
             ren_accepted.flag = rf;
             strncpy(ren_accepted.cmd, "renamer", sizeof(ren_accepted.cmd) - 1);
-            strncpy(ren_accepted.filename, "/etc/hosts", sizeof(ren_accepted.filename) - 1);
+            event_set_raw_path(&ren_accepted, false, "/etc/hosts");
+            event_set_raw_path(&ren_accepted, true, "/tmp/hosts.tmp");
             assert(dispatch.process_event(ren_accepted) == 0);
             auto cached_ren = dispatch.get_events_from_queue(10);
             assert(cached_ren.size() == 1);
+            assert(cached_ren[0]["file"] == "/etc/hosts");
+            assert(cached_ren[0]["old_file"] == "/tmp/hosts.tmp");
             assert(cached_ren[0]["filename"] == "/etc/hosts");
+            assert(cached_ren[0]["oldfilename"] == "/tmp/hosts.tmp");
+            assert(cached_ren[0]["dir1"] == "");
+            assert(cached_ren[0]["dir2"] == "");
+            assert(cached_ren[0]["dir3"] == "");
+            assert(cached_ren[0]["dir4"] == "");
             assert(cached_ren[0]["pid"] == 2);
         }
 
@@ -1388,7 +1388,7 @@ int main()
         ce.ppid = 0;
         ce.flag = SYS_write;
         strncpy(ce.cmd, "bash", sizeof(ce.cmd) - 1);
-        strncpy(ce.filename, "f", sizeof(ce.filename) - 1);
+        event_set_raw_path(&ce, false, "/f");
 
         // cache_data disabled: nothing is cached
         pc.cache_data = false;
@@ -1409,6 +1409,50 @@ int main()
         assert(arr[0]["pid"] == 3);
         assert(arr[1]["pid"] == 4);
 
+        // Deep VFS path populates file with full path and dir1..dir4 with the
+        // 4 nearest parent directories; relative syscall events behave likewise.
+        PostData pcompat;
+        pcompat.cache_data = true;
+        pcompat.max_event_queue_size = 8;
+
+        struct event deep_ev{};
+        deep_ev.pid = 11;
+        deep_ev.flag = SYS_write;
+        strncpy(deep_ev.cmd, "vim", sizeof(deep_ev.cmd) - 1);
+        event_set_raw_path(&deep_ev, false, "/a/b/c/d/e/file.txt");
+        pcompat.cache_event(&deep_ev);
+
+        struct event rel_ren{};
+        rel_ren.pid = 12;
+        rel_ren.flag = SYS_renameat;
+        strncpy(rel_ren.cmd, "mv", sizeof(rel_ren.cmd) - 1);
+        const char base_comp[] = "\x03" "etc";
+        const char rel_name[] = "hosts";
+        memcpy(rel_ren.payload, base_comp, 4);
+        memcpy(rel_ren.payload + 4, rel_name, 5);
+        rel_ren.path.offset = 0;
+        rel_ren.path.base_len = 4;
+        rel_ren.path.len = 9;
+        rel_ren.path.flags = EVENT_PATH_F_BASE_REL;
+        rel_ren.path.status = EVENT_PATH_OK;
+        rel_ren.payload_len = 9;
+        pcompat.cache_event(&rel_ren);
+
+        auto compat_arr = pcompat.get_events_from_queue(10);
+        assert(compat_arr.size() == 2);
+        assert(compat_arr[0]["file"] == "/a/b/c/d/e/file.txt");
+        assert(compat_arr[0]["filename"] == "file.txt");
+        assert(compat_arr[0]["dir1"] == "e");
+        assert(compat_arr[0]["dir2"] == "d");
+        assert(compat_arr[0]["dir3"] == "c");
+        assert(compat_arr[0]["dir4"] == "b");
+        assert(compat_arr[1]["file"] == "/etc/hosts");
+        assert(compat_arr[1]["filename"] == "hosts");
+        assert(compat_arr[1]["dir1"] == "etc");
+        assert(compat_arr[1]["dir2"] == "");
+        assert(compat_arr[1]["dir3"] == "");
+        assert(compat_arr[1]["dir4"] == "");
+
         // Kernel-derived names with invalid UTF-8 used to make the cached
         // queue impossible to serialize, breaking /monitor_file_status.
         PostData ps;
@@ -1417,8 +1461,7 @@ int main()
         ue.pid = 9;
         ue.flag = SYS_write;
         strncpy(ue.cmd, "bad\xFF" "cmd", sizeof(ue.cmd) - 1);
-        strncpy(ue.filename, "file\xFF" ".txt", sizeof(ue.filename) - 1);
-        strncpy(ue.dir1, "di\xFF" "r", sizeof(ue.dir1) - 1);
+        event_set_raw_path(&ue, false, "/di\xFFr/file\xFF.txt");
         ps.cache_data = true;
         ps.max_event_queue_size = 4;
         ps.cache_event(&ue);
@@ -1700,9 +1743,8 @@ int main()
         bad.pid = 424242;               // no real proc trace / no ptrace reads
         bad.uid = bad.gid = 0;
         // Invalid sequences in a filename and in the command (task->comm).
-        strncpy(bad.filename, "bad_\xF5\x80\x80\x80\xFF.txt", sizeof(bad.filename) - 1);
+        event_set_raw_path(&bad, false, "bad_\xF5\x80\x80\x80\xFF.txt");
         strncpy(bad.cmd, "proc_\xED\xA0\x80", sizeof(bad.cmd) - 1);
-        bad.filename[sizeof(bad.filename) - 1] = '\0';
         bad.cmd[sizeof(bad.cmd) - 1] = '\0';
 
         const std::string replacement = "\xEF\xBF\xBD";  // U+FFFD
@@ -1771,8 +1813,7 @@ int main()
             ev.pid = 101;
             ev.flag = SYS_write;
             strncpy(ev.cmd, "writer", sizeof(ev.cmd) - 1);
-            strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
-            strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
+            event_set_raw_path(&ev, false, "/etc/hosts");
             assert(pe_ok.process_event(ev) == 0);
             assert(pe_ok.exporter_ptr->file_access_counter->Value() == 1.0);
         }
@@ -2092,9 +2133,7 @@ int main()
             ev.pid = 123;
             ev.flag = SYS_write;
             strncpy(ev.cmd, "vim", sizeof(ev.cmd) - 1);
-            strncpy(ev.dir2, "var", sizeof(ev.dir2) - 1);
-            strncpy(ev.dir1, "log", sizeof(ev.dir1) - 1);
-            strncpy(ev.filename, "app.conf", sizeof(ev.filename) - 1);
+            event_set_raw_path(&ev, false, "/var/log/app.conf");
             assert(r.is_valid_event(ev) == true);
 
             strncpy(ev.cmd, "systemd", sizeof(ev.cmd) - 1);

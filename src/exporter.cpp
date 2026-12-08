@@ -1,4 +1,5 @@
 #include "exporter.hpp"
+#include "event_path.hpp"
 
 
 PrometheusExporter::PrometheusExporter(const std::string& address, int cache_timeout_seconds) 
@@ -119,27 +120,9 @@ void PrometheusExporter::evict_series_locked(const std::string& key)
     gauge_cache_timestamps.erase(key);
 }
 
-// dir:/dir4/dir3/dir2/dir1/filename
-std::string PrometheusExporter::get_full_path(const struct event *event) 
+std::string PrometheusExporter::get_full_path(const struct event *event)
 {
-    LOG_DEBUG("Constructing full path for event with filename: " + std::string(event->filename));
-
-    const char *parts[] = {event->dir4, event->dir3, event->dir2, event->dir1, event->filename};
-    std::string fullpath;
-    for (const char *part : parts) {
-        if (part[0] == '\0' || (part[0] == '/' && part[1] == '\0')) {
-            continue;
-        }
-        if (!fullpath.empty()) {
-            fullpath.push_back('/');
-        }
-        fullpath += part;
-    }
-
-    if (!fullpath.empty() && fullpath.front() != '/') {
-        fullpath.insert(fullpath.begin(), '/');
-    }
-
+    std::string fullpath = event_primary_path(event);
     LOG_DEBUG("Constructed full path: " + fullpath);
     return fullpath;
 }
@@ -151,24 +134,8 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
     // must not read past nr_map[].
     const std::string operation = (e.flag >= 0 && e.flag < SYS_NR_MAX)
                                       ? nr_map[e.flag] : "unknown";
-    LOG_DEBUG("Setting metrics for event with filename: " + std::string(e.filename) + " and operation: " + operation);
-    std::string filename = std::string(e.filename);
-    // PostData passes the same path it publishes in the JSON "file" field
-    // (the monitored side of a rename), so the metric label and the event
-    // agree. Direct callers/tests may omit it and get the historical
-    // rebuilt-path fallback.
-    if (!reported_file.empty()) {
-        filename = reported_file;
-    } else if (e.flag == SYS_write || e.flag == SYS_unlinkat ||
-               e.flag == SYS_copy_file_range || e.flag == SYS_rename ||
-               e.flag == SYS_renameat || e.flag == SYS_renameat2 ||
-               e.flag == SYS_truncate || e.flag == SYS_chmod ||
-               e.flag == SYS_chown)
-    {
-        filename = get_full_path(&e);
-    } else {
-        filename = e.filename;
-    }
+    std::string filename = !reported_file.empty() ? reported_file : get_full_path(&e);
+    LOG_DEBUG("Setting metrics for event with file: " + filename + " and operation: " + operation);
     
     std::map<std::string, std::string> base_labels = {
         {"operation", operation},

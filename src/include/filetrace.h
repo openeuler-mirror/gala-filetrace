@@ -7,14 +7,17 @@
 #define NULL ((void *)0)
 #endif
 
-#define MAX_DEPTH 4
-#define MAX_DIRNAME_LEN 16
-#define MAX_FILENAME_LEN 64
+#define EVENT_PATH_CAP 512
+#define EVENT_PATH_PAD (EVENT_PATH_CAP + 8)
+#define EVENT_MAX_PAYLOAD (EVENT_PATH_CAP * 2)
+#define EVENT_MAX_WALK_STEPS 32
+#define EVENT_MAX_COMP_LEN 255
+
 #define MAX_CMD_LEN 32
 #define MAX_TASK_COMM_LEN 32
 #define ARGSIZE 16
 #define MAX_ARGS 4
-#define MAX_ARGS_COUNT 20 
+#define MAX_ARGS_COUNT 20
 
 #ifndef S_IFMT
 #define S_IFMT  00170000
@@ -38,6 +41,36 @@
 #define PF_KTHREAD 0x00200000
 
 #define AT_FDCWD -100
+
+enum event_path_status {
+    EVENT_PATH_UNSET = 0,
+    EVENT_PATH_OK = 1,
+    EVENT_PATH_TRUNCATED = 2,
+    EVENT_PATH_ERROR = 3,
+    EVENT_PATH_OUT_OF_ROOT = 4,
+};
+
+enum event_path_flags {
+    EVENT_PATH_F_REV_COMPS = 0, /* [u8 len][bytes...] in reverse ancestor order */
+    EVENT_PATH_F_RAW = 1,       /* forward raw path bytes (absolute syscall arg) */
+    EVENT_PATH_F_BASE_REL = 2,  /* [0..base_len) rev comps + [base_len..len) relative raw bytes */
+};
+
+struct event_path_meta {
+    unsigned short offset;
+    unsigned short len;
+    unsigned short base_len;
+    unsigned char status;
+    unsigned char flags;
+};
+
+struct root_cfg {
+    unsigned long long root_mnt;
+    unsigned long long root_dentry;
+    unsigned int mnt_ns_inum;
+    unsigned int initialized;
+};
+
 struct event {
     unsigned int pid;
     unsigned int ppid;
@@ -48,20 +81,16 @@ struct event {
     char cmd[16];
     char pcmd[16];
     unsigned long i_ino;
-    char filename[MAX_FILENAME_LEN];
-    char dir1[MAX_DIRNAME_LEN];
-    char dir2[MAX_DIRNAME_LEN];
-    char dir3[MAX_DIRNAME_LEN];
-    char dir4[MAX_DIRNAME_LEN];
-
-    char oldfilename[MAX_FILENAME_LEN];
-    char odir1[MAX_DIRNAME_LEN];
-    char odir2[MAX_DIRNAME_LEN];
-    char odir3[MAX_DIRNAME_LEN];
-    char odir4[MAX_DIRNAME_LEN];
     int flag;
-    unsigned int uid,gid;
+    unsigned int uid;
+    unsigned int gid;
+    struct event_path_meta path;
+    struct event_path_meta old_path;
+    unsigned int payload_len;
+    char payload[EVENT_MAX_PAYLOAD];
 };
+
+#define EVENT_HDR_SIZE (__builtin_offsetof(struct event, payload))
 
 //save parent process info
 struct pinfo_t {
@@ -77,6 +106,7 @@ struct pinfo_t {
     // overwrites the sys_enter_execve one, and ARGSIZE (16) would truncate
     // most real paths anyway, so any argument fields here stayed empty.
 };
+
 enum syscall_flag {
     SYS_unlinkat = 0,
     SYS_copy_file_range,
@@ -89,6 +119,7 @@ enum syscall_flag {
     SYS_chown,
     SYS_NR_MAX
 };
+
 static const char *nr_map[] = {
     "sys_enter_unlinkat",        // SYS_unlinkat = 0
     "sys_enter_copy_file_range", // SYS_copy_file_range = 1
