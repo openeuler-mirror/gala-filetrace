@@ -24,6 +24,14 @@
 #define S_IFREG 0100000
 #endif
 
+#ifndef S_IFDIR
+#define S_IFDIR 0040000
+#endif
+
+#ifndef S_IFLNK
+#define S_IFLNK 0120000
+#endif
+
 #ifndef S_ISREG
 #define S_ISREG(m)  (((m) & 00170000) == 0100000)
 #endif
@@ -76,6 +84,9 @@ enum syscall_flag {
     SYS_renameat,
     SYS_renameat2,
     SYS_write,
+    SYS_truncate,
+    SYS_chmod,
+    SYS_chown,
     SYS_NR_MAX
 };
 static const char *nr_map[] = {
@@ -84,6 +95,13 @@ static const char *nr_map[] = {
     "sys_enter_rename",          // SYS_rename = 2
     "sys_enter_renameat",        // SYS_renameat = 3
     "sys_enter_renameat2",       // SYS_renameat2 = 4
-    "sys_enter_write"            // SYS_write = 5
+    "sys_enter_write",           // SYS_write = 5
+    "sys_enter_truncate",        // SYS_truncate = 6
+    "sys_enter_chmod",           // SYS_chmod = 7
+    "sys_enter_chown"            // SYS_chown = 8
 };
+#ifdef __cplusplus
+static_assert(sizeof(nr_map) / sizeof(nr_map[0]) == SYS_NR_MAX,
+              "nr_map size must match SYS_NR_MAX");
+#endif
 #endif // FILETRACE_H

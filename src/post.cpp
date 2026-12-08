@@ -568,12 +568,7 @@ int PostData::process_event(struct event e)
 int PostData::send(struct event e)
 {
     LOG_DEBUG("Send event to Aops.");
-    // Renames report the monitored side in the JSON "file" field; pass the
-    // same path to the exporter so the metric label does not diverge.
-    std::string reported_file;
-    if (e.flag == SYS_rename || e.flag == SYS_renameat || e.flag == SYS_renameat2) {
-        reported_file = get_reported_path(&e);
-    }
+    std::string reported_file = get_reported_path(&e);
     exporter_ptr->set_metrics(e, reported_file);
     print_event(&e);
     std::string data = convert_to_string(e);
@@ -884,7 +879,8 @@ std::string PostData::convert_to_string(struct event &e)
     // out of the ring-buffer callback and terminates the daemon. sanitize_utf8()
     // is idempotent on already-valid text, so re-sanitizing is harmless.
     if (e.flag == SYS_write || e.flag == SYS_unlinkat ||
-        e.flag == SYS_copy_file_range) {
+        e.flag == SYS_copy_file_range || e.flag == SYS_truncate ||
+        e.flag == SYS_chmod || e.flag == SYS_chown) {
         json_data["file"] = sanitize_utf8(get_full_path(&e));
     } else if (e.flag == SYS_rename || e.flag == SYS_renameat || e.flag == SYS_renameat2) {
         std::string oldpath;
@@ -1024,6 +1020,18 @@ bool PostData::is_valid_event(struct event &e)
             fullpath = get_full_path(&e);
             if(!compare_config_file(conf_list, fullpath)) {
                 return false; 
+            }
+            break;
+        case SYS_truncate:
+        case SYS_chmod:
+        case SYS_chown:
+            // Allow explicitly monitored dotfiles/dotdirs (e.g. .env, .ssh).
+            if (e.filename[0] == '\0') {
+                return false;
+            }
+            fullpath = get_full_path(&e);
+            if (!compare_config_file(conf_list, fullpath)) {
+                return false;
             }
             break;
         default:
@@ -1271,6 +1279,9 @@ std::string PostData::get_reported_path(const struct event *event,
         case SYS_write:
         case SYS_unlinkat:
         case SYS_copy_file_range:
+        case SYS_truncate:
+        case SYS_chmod:
+        case SYS_chown:
             return get_full_path(event);
         default:
             return event->filename;

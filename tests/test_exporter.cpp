@@ -668,6 +668,39 @@ static void test_info_gauge_has_no_ts_label()
     std::cout << "  PASS: info gauge has no ts label" << std::endl;
 }
 
+// ---- Test: set_metrics for SYS_truncate, SYS_chmod, SYS_chown events ----
+static void test_set_metrics_truncate_chmod_chown()
+{
+    PrometheusExporter exp("127.0.0.1:19114", 30);
+    const struct {
+        int flag;
+        const char* op;
+        const char* filename;
+        const char* dir1;
+        const char* expected_path;
+    } cases[] = {
+        {SYS_truncate, "sys_enter_truncate", "hosts", "etc", "/etc/hosts"},
+        {SYS_chmod,    "sys_enter_chmod",    ".env",  "etc", "/etc/.env"},
+        {SYS_chown,    "sys_enter_chown",    ".ssh",  "root", "/root/.ssh"},
+    };
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); ++i) {
+        unsigned int pid = 2300 + 2 * static_cast<unsigned int>(i);
+        struct event e = make_event(pid, 1, "tool", cases[i].filename, cases[i].dir1,
+                                    nullptr, nullptr, nullptr, cases[i].flag,
+                                    1000 + static_cast<unsigned int>(i), 2000, 9800 + 2 * i);
+        exp.set_metrics(e);
+        assert_info_metric_labels(exp, e, cases[i].expected_path, cases[i].op);
+
+        struct event e_override = make_event(pid + 1, 1, "tool", cases[i].filename, cases[i].dir1,
+                                             nullptr, nullptr, nullptr, cases[i].flag,
+                                             e.uid, e.gid, 9801 + 2 * i);
+        exp.set_metrics(e_override, "/override/target");
+        assert_info_metric_labels(exp, e_override, "/override/target", cases[i].op);
+    }
+    assert(info_metric_count(exp) == 6);
+    std::cout << "  PASS: set_metrics for SYS_truncate/SYS_chmod/SYS_chown events" << std::endl;
+}
+
 int main()
 {
     std::cout << "Running PrometheusExporter unit tests..." << std::endl;
@@ -697,6 +730,7 @@ int main()
     test_capacity_cap_disabled_when_zero();
     test_set_metrics_unknown_flag_else_branch();
     test_info_gauge_has_no_ts_label();
+    test_set_metrics_truncate_chmod_chown();
 
     std::cout << "All PrometheusExporter unit tests passed." << std::endl;
     return 0;
