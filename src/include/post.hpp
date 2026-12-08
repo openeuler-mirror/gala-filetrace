@@ -137,5 +137,14 @@ class PostData {
         std::mutex http_server_mutex;
         httplib::Server *http_server = nullptr;
         std::atomic<bool> http_server_stop_requested{false};
+        // Joinable handle for the thread started in the constructor. The
+        // destructor stops the server and joins it so the handlers (which
+        // capture `this`) cannot outlive the object.
+        std::thread http_server_thread_;
+        // Stops and joins the HTTP and publisher workers. Used by the
+        // destructor and by the constructor's exception handler: a partially
+        // constructed object never runs ~PostData(), and a joinable thread
+        // member would call std::terminate() during unwinding.
+        void shutdown_threads();
 };
 #endif
