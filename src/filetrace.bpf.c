@@ -273,15 +273,21 @@ int enter_unlinkat(const struct trace_event_raw_sys_enter *ctx)
     return 0;
 }
 
-// Fill an event for the destination file of a copy operation: pid/ppid/cmd,
-// inode and the path rebuilt from the dentry chain (dir1..dir4 hold the parent
-// directories, filename the basename). Shared by the fd based and the file
-// based capture paths below.
-static __always_inline struct event *create_file_event(struct file *file, int flag)
+// Fill and submit an event for the destination file of a copy operation:
+// pid/ppid/cmd, inode and the path rebuilt from the dentry chain (dir1..dir4
+// hold the parent directories, filename the basename). Submitting inside this
+// helper avoids returning a ringbuf pointer across an inline boundary, which
+// causes clang 12 + Linux 5.10 verifier to explore a dead NULL-check branch
+// with an unreleased ringbuf reference.
+static __always_inline void emit_file_event(struct file *file, int flag)
 {
+    if (!file) {
+        return;
+    }
+
     struct event *e = bpf_create_ringbuf();
     if (!e) {
-        return NULL;
+        return;
     }
     e->flag = flag;
 
@@ -304,17 +310,12 @@ static __always_inline struct event *create_file_event(struct file *file, int fl
         bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
     }
 
-    if (!file) {
-        bpf_ringbuf_discard(e, 0);
-        return NULL;
-    }
-
     //get file ino from struct file
     struct inode *inode = NULL;
     bpf_probe_read(&inode, sizeof(inode), &file->f_inode);
     if (!inode) {
         bpf_ringbuf_discard(e, 0);
-        return NULL;
+        return;
     }
     bpf_probe_read(&e->i_ino, sizeof(inode->i_ino), &inode->i_ino);
 
@@ -324,7 +325,7 @@ static __always_inline struct event *create_file_event(struct file *file, int fl
     // skip pipes, sockets and devices instead of reporting them
     if ((mode & S_IFMT) != S_IFREG) {
         bpf_ringbuf_discard(e, 0);
-        return NULL;
+        return;
     }
 
     //get filename from struct file
@@ -337,14 +338,17 @@ static __always_inline struct event *create_file_event(struct file *file, int fl
     bpf_probe_read(&dentry, sizeof(dentry), &path.dentry);
     if (!dentry) {
         bpf_ringbuf_discard(e, 0);
-        return NULL;
+        return;
     }
     bpf_probe_read(&pathname, sizeof(pathname), &dentry->d_name);
 
     fill_parent_dirs(e, dentry);
 
     bpf_probe_read_str((void*)&e->filename, sizeof(e->filename), (const void*)pathname.name);
-    return e;
+    #ifdef GALA_DEBUG
+    bpf_printk("copy_file_range detected: PID=%u, PPID=%u, file='%s'\n", e->pid, e->ppid, e->filename);
+    #endif
+    bpf_ringbuf_submit(e, 0);
 }
 
 //for copy command
@@ -377,14 +381,7 @@ int BPF_PROG(trace_copy_file_range, struct file *file_in, __u64 pos_in,
         return 0;
     }
 
-    struct event *e = create_file_event(file_out, SYS_copy_file_range);
-    if (!e) {
-        return 0;
-    }
-    #ifdef GALA_DEBUG
-    bpf_printk("copy_file_range detected: PID=%u, PPID=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
+    emit_file_event(file_out, SYS_copy_file_range);
     return 0;
 }
 
@@ -426,14 +423,7 @@ int copy_file_range(const struct trace_event_raw_sys_enter *ctx)
         bpf_probe_read(&file, sizeof(file), &fd_array[fd]);
     }
 
-    struct event *e = create_file_event(file, SYS_copy_file_range);
-    if (!e) {
-        return 0;
-    }
-    #ifdef GALA_DEBUG
-    bpf_printk("copy_file_range detected: PID=%u, PPID=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
+    emit_file_event(file, SYS_copy_file_range);
     return 0;
 }
 
