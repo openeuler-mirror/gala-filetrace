@@ -23,6 +23,7 @@
 #include <cstring>
 #include <iostream>
 #include <thread>
+#include "event_path.hpp"
 #include <unistd.h>
 
 #define private public
@@ -78,7 +79,7 @@ static void test_sample_once_should_populate_rows_and_usage()
     ev.ppid = 1;
     ev.uid = 0;
     snprintf(ev.cmd, sizeof(ev.cmd), "test_tui");
-    strncpy(ev.filename, "/etc/hosts", sizeof(ev.filename) - 1);
+    event_set_raw_path(&ev, false, "/etc/hosts");
     ev.flag = SYS_write;
     stats.on_event(ev, "/etc/hosts");
 
@@ -108,8 +109,7 @@ static void test_handle_mouse_blank_row_should_clear_selection()
         memset(&ev, 0, sizeof(ev));
         ev.pid = p.pid;
         ev.flag = SYS_write;
-        strncpy(ev.filename, "hosts", sizeof(ev.filename) - 1);
-        strncpy(ev.dir1, "etc", sizeof(ev.dir1) - 1);
+        event_set_raw_path(&ev, false, "/etc/hosts");
         for (uint64_t i = 0; i < p.ops; i++) {
             stats.on_event(ev, "/etc/hosts");
         }
@@ -163,7 +163,7 @@ static void test_sample_once_should_clamp_device_scroll()
     memset(&ev, 0, sizeof(ev));
     ev.pid = 12345;
     ev.flag = SYS_write;
-    strncpy(ev.filename, "f", sizeof(ev.filename) - 1);
+    event_set_raw_path(&ev, false, "/dev0");
     stats.on_event(ev, "/dev0");
 
     TuiOptions opts;
@@ -215,7 +215,7 @@ static TraceStats *make_stats_with_procs()
         ev.ppid = 1;
         ev.uid = 0;
         snprintf(ev.cmd, sizeof(ev.cmd), "proc%u", p.pid);
-        strncpy(ev.filename, "/etc/hosts", sizeof(ev.filename) - 1);
+        event_set_raw_path(&ev, false, "/etc/hosts");
         ev.flag = SYS_write;
         for (uint64_t i = 0; i < p.ops; i++) {
             stats->on_event(ev, "/etc/hosts");
@@ -287,7 +287,7 @@ static void test_sample_once_should_relocate_selection_after_resort()
     ev.ppid = 1;
     ev.uid = 0;
     snprintf(ev.cmd, sizeof(ev.cmd), "proc%u", 100u);
-    strncpy(ev.filename, "/etc/hosts", sizeof(ev.filename) - 1);
+    event_set_raw_path(&ev, false, "/etc/hosts");
     ev.flag = SYS_write;
     for (int i = 0; i < 10; i++) {
         stats.on_event(ev, "/etc/hosts");
@@ -749,7 +749,7 @@ static TraceStats *make_stats_with_many_procs_and_devices(int num_procs, int num
         ev.uid = 0;
         snprintf(ev.cmd, sizeof(ev.cmd), "proc_%d", i);
         const std::string &path = paths[i % num_devices];
-        strncpy(ev.filename, path.c_str(), sizeof(ev.filename) - 1);
+        event_set_raw_path(&ev, false, path);
         ev.flag = SYS_write;
         for (int op = 0; op < i + 1; op++) {
             stats->on_event(ev, path);
@@ -1323,7 +1323,7 @@ static void test_move_cursor_should_dispatch_by_focus()
         memset(&ev, 0, sizeof(ev));
         ev.pid = pid;
         ev.flag = SYS_write;
-        strncpy(ev.filename, "dev0", sizeof(ev.filename) - 1);
+        event_set_raw_path(&ev, false, "/dev0");
         stats.on_event(ev, "/dev0");
     }
 
@@ -1370,7 +1370,7 @@ static void test_scroll_list_should_clamp_bounds_and_guard_empty()
         memset(&ev, 0, sizeof(ev));
         ev.pid = pid;
         ev.flag = SYS_write;
-        strncpy(ev.filename, "dev0", sizeof(ev.filename) - 1);
+        event_set_raw_path(&ev, false, "/dev0");
         stats.on_event(ev, "/dev0");
     }
 

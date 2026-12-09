@@ -6,10 +6,27 @@
 
 char _license[] SEC("license") = "GPL";
 
+#ifndef barrier_var
+#define barrier_var(var) asm volatile("" : "=r"(var) : "0"(var))
+#endif
+
 // Set by user space before the BPF object is loaded. Events emitted by the
 // tracer itself must not be sent back to user space, otherwise logging while
 // handling an event can recursively generate more file events.
 const volatile __u32 self_tgid = 0;
+
+// Mount namespace inode and root fd of the tracer process, injected before
+// load so file events from other mount namespaces or chroots are filtered out.
+const volatile __u32 self_mnt_ns_inum = 0;
+const volatile __u32 init_root_fd = 0;
+
+struct event_scratch {
+    struct event ev;
+    // Tail safety padding required by the Linux 5.10 BPF verifier, which sums
+    // the upper bounds of offset and length independently during helper checks.
+    // Never transmitted over the ring buffer.
+    char verifier_pad[EVENT_PATH_PAD];
+};
 
 // Process info used to rebuild the process tree of an event. Entries are kept
 // after the process exits so a short-lived process (sh -c, cp, ...) can still
@@ -23,35 +40,147 @@ struct {
     __uint(max_entries, 8192);
 } exec_map SEC(".maps");
 
+// One-entry map holding the tracer's sampled (root_mnt, root_dentry) baseline.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, struct root_cfg);
+    __uint(max_entries, 1);
+} root_cfg_map SEC(".maps");
+
+// Per-CPU scratch buffer for assembling variable-length events before
+// submitting only the active bytes via bpf_ringbuf_output().
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, struct event_scratch);
+    __uint(max_entries, 1);
+} event_scratch_map SEC(".maps");
+
 // Define a ring buffer map for events
 struct {
     __uint(type, BPF_MAP_TYPE_RINGBUF);
     __uint(max_entries, 1 << 24); // 16MB ring buffer
 } events SEC(".maps");
 
-static __always_inline struct event* bpf_create_ringbuf(void)
+static __always_inline struct mount *real_mount(struct vfsmount *mnt)
+{
+    return container_of(mnt, struct mount, mnt);
+}
+
+// One-shot startup probe: user space holds open("/", O_PATH | O_CLOEXEC) and
+// triggers fcntl(root_fd, F_GETFD) once before detaching this probe.
+SEC("tracepoint/syscalls/sys_enter_fcntl")
+int init_sample_root(const struct trace_event_raw_sys_enter *ctx)
+{
+    __u32 tgid = bpf_get_current_pid_tgid() >> 32;
+    if (self_tgid == 0 || tgid != self_tgid) {
+        return 0;
+    }
+
+    __u32 fd = (__u32)ctx->args[0];
+    if (fd != init_root_fd) {
+        return 0;
+    }
+
+    __u32 key = 0;
+    struct root_cfg *cfg = bpf_map_lookup_elem(&root_cfg_map, &key);
+    if (!cfg || cfg->initialized) {
+        return 0;
+    }
+
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct fs_struct *fs = BPF_CORE_READ(t, fs);
+    if (!fs) {
+        return 0;
+    }
+
+    struct vfsmount *root_mnt = BPF_CORE_READ(fs, root.mnt);
+    struct dentry *root_dentry = BPF_CORE_READ(fs, root.dentry);
+
+    // Cross-check against the held O_PATH root fd so we know the fd keeps
+    // both mount and dentry references alive for the daemon's lifetime.
+    struct files_struct *files = BPF_CORE_READ(t, files);
+    struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+    struct file **fd_array = BPF_CORE_READ(fdt, fd);
+    struct file *file = NULL;
+    if (!fd_array || bpf_probe_read_kernel(&file, sizeof(file), &fd_array[fd]) < 0 || !file) {
+        return 0;
+    }
+
+    struct vfsmount *fd_mnt = BPF_CORE_READ(file, f_path.mnt);
+    struct dentry *fd_dentry = BPF_CORE_READ(file, f_path.dentry);
+    if (!root_mnt || !root_dentry || root_mnt != fd_mnt || root_dentry != fd_dentry) {
+        return 0;
+    }
+
+    struct nsproxy *nsproxy = BPF_CORE_READ(t, nsproxy);
+    struct mnt_namespace *mnt_ns = BPF_CORE_READ(nsproxy, mnt_ns);
+    __u32 inum = BPF_CORE_READ(mnt_ns, ns.inum);
+
+    cfg->root_mnt = (__u64)root_mnt;
+    cfg->root_dentry = (__u64)root_dentry;
+    cfg->mnt_ns_inum = inum;
+    cfg->initialized = 1;
+    return 0;
+}
+
+// Acquire the per-CPU scratch event after enforcing self-filtering and caller
+// view isolation (same mount namespace and same fs->root as the tracer).
+static __always_inline struct event *bpf_acquire_event(struct task_struct *t,
+                                                       struct root_cfg **out_cfg)
 {
     __u32 current_tgid = bpf_get_current_pid_tgid() >> 32;
     if (self_tgid != 0 && current_tgid == self_tgid) {
         return NULL;
     }
 
-    struct event *e = bpf_ringbuf_reserve(&events, sizeof(struct event), 0);
-    if (!e) {
+    __u32 key = 0;
+    struct root_cfg *cfg = bpf_map_lookup_elem(&root_cfg_map, &key);
+    if (!cfg || !cfg->initialized) {
         return NULL;
     }
-    __builtin_memset(e, 0, sizeof(struct event));
-    return e;
+
+    struct nsproxy *nsproxy = BPF_CORE_READ(t, nsproxy);
+    struct mnt_namespace *mnt_ns = BPF_CORE_READ(nsproxy, mnt_ns);
+    __u32 inum = BPF_CORE_READ(mnt_ns, ns.inum);
+    if (self_mnt_ns_inum != 0 && inum != self_mnt_ns_inum) {
+        return NULL;
+    }
+
+    struct fs_struct *fs = BPF_CORE_READ(t, fs);
+    struct vfsmount *cur_root_mnt = BPF_CORE_READ(fs, root.mnt);
+    struct dentry *cur_root_dentry = BPF_CORE_READ(fs, root.dentry);
+    if ((__u64)cur_root_mnt != cfg->root_mnt || (__u64)cur_root_dentry != cfg->root_dentry) {
+        return NULL;
+    }
+
+    struct event_scratch *sc = bpf_map_lookup_elem(&event_scratch_map, &key);
+    if (!sc) {
+        return NULL;
+    }
+    __builtin_memset(&sc->ev, 0, EVENT_HDR_SIZE);
+    *out_cfg = cfg;
+    return &sc->ev;
+}
+
+static __always_inline void bpf_submit_event(struct event *e)
+{
+    __u32 plen = e->payload_len;
+    if (plen > EVENT_MAX_PAYLOAD) {
+        plen = EVENT_MAX_PAYLOAD;
+    }
+    barrier_var(plen);
+    __u64 out_sz = EVENT_HDR_SIZE + (plen & (EVENT_MAX_PAYLOAD - 1));
+    if (plen == EVENT_MAX_PAYLOAD) {
+        out_sz = EVENT_HDR_SIZE + EVENT_MAX_PAYLOAD;
+    }
+    bpf_ringbuf_output(&events, e, out_sz, 0);
 }
 
 // Generation of a process keyed by tgid: use the thread group leader's
 // start_boottime. task->start_boottime is per-thread and /proc/<tgid>/stat
 // reports the leader's value, so both sides of the comparison agree.
-//
-// start_boottime is resolved through CO-RE: bpf_core_field_exists() is
-// checked against the *running* kernel's BTF at load time, so a kernel
-// without the field degrades to "unknown" (0) instead of reading at a
-// wrong offset and failing every generation comparison.
 static __always_inline unsigned long long leader_start_boottime(struct task_struct *leader)
 {
     if (!bpf_core_field_exists(leader->start_boottime)) {
@@ -59,8 +188,6 @@ static __always_inline unsigned long long leader_start_boottime(struct task_stru
     }
     unsigned long long start = 0;
     if (bpf_core_read(&start, sizeof(start), &leader->start_boottime) < 0) {
-        // 0 means unknown: user space then skips generation validation
-        // instead of dropping the whole process tree.
         return 0;
     }
     return start;
@@ -71,17 +198,13 @@ static __always_inline unsigned long long leader_start_boottime(struct task_stru
 static __always_inline unsigned long long task_start_boottime(struct task_struct *t)
 {
     struct task_struct *leader = NULL;
-    if (bpf_core_read(&leader, sizeof(leader), &t->group_leader) < 0 ||
-        !leader) {
+    if (bpf_core_read(&leader, sizeof(leader), &t->group_leader) < 0 || !leader) {
         leader = t;
     }
     return leader_start_boottime(leader);
 }
 
-// Generation of the current task. When this thread already is the group
-// leader - the common single-threaded case for the hot syscall hooks -
-// the tid/tgid pair from bpf_get_current_pid_tgid() proves it without the
-// extra group_leader dereference.
+// Generation of the current task.
 static __always_inline unsigned long long current_start_boottime(struct task_struct *t)
 {
     unsigned long long pid_tgid = bpf_get_current_pid_tgid();
@@ -91,754 +214,13 @@ static __always_inline unsigned long long current_start_boottime(struct task_str
     return task_start_boottime(t);
 }
 
-// Walk up to MAX_DEPTH levels of dentry->d_parent starting from `dentry`,
-// storing each parent directory name into e->dir1..dir4 (nearest parent
-// first). User space rebuilds the full path as /dir4/dir3/dir2/dir1/filename.
-static __always_inline void fill_parent_dirs(struct event *e, struct dentry *dentry)
+static __always_inline void fill_task_common(struct event *e, struct task_struct *t)
 {
-    struct dentry *d_parent;
-    #pragma unroll
-    for (int i = 0; i < MAX_DEPTH; i++)
-    {
-        bpf_probe_read(&d_parent, sizeof(d_parent), &dentry->d_parent);
-        if (d_parent == dentry) {
-            break;
-        }
-        struct qstr parent_name;
-        // zero-init so a failed read cannot leave a garbage name pointer
-        __builtin_memset(&parent_name, 0, sizeof(parent_name));
-        bpf_probe_read(&parent_name, sizeof(parent_name), &d_parent->d_name);
-        if(i == 0){
-            bpf_probe_read_str(&e->dir1, sizeof(e->dir1), parent_name.name);
-        }else if(i == 1){
-            bpf_probe_read_str(&e->dir2, sizeof(e->dir2), parent_name.name);
-        }else if(i == 2){
-            bpf_probe_read_str(&e->dir3, sizeof(e->dir3), parent_name.name);
-        }else if(i == 3){
-            bpf_probe_read_str(&e->dir4, sizeof(e->dir4), parent_name.name);
-        }
-        dentry = d_parent;
-    }
-}
-
-// Resolve the base directory dentry for a *at() syscall: AT_FDCWD means
-// "relative to the process CWD", any other non-negative value is a directory
-// fd. Returns NULL when the base cannot be resolved, in which case the caller
-// leaves the dir fields empty.
-static __always_inline struct dentry *resolve_base_dentry(struct task_struct *t, int dfd)
-{
-    struct dentry *base = NULL;
-    if (dfd == AT_FDCWD) {
-        struct fs_struct *fs = NULL;
-        struct path pwd;
-        __builtin_memset(&pwd, 0, sizeof(pwd));
-        bpf_probe_read(&fs, sizeof(fs), &t->fs);
-        if (!fs) {
-            return NULL;
-        }
-        bpf_probe_read(&pwd, sizeof(pwd), &fs->pwd);
-        bpf_probe_read(&base, sizeof(base), &pwd.dentry);
-    } else {
-        if (dfd < 0) {
-            return NULL;
-        }
-        struct files_struct *files = NULL;
-        struct fdtable *fdt = NULL;
-        struct file **fd_array = NULL;
-        struct file *file = NULL;
-        struct path fpath;
-        bpf_probe_read(&files, sizeof(files), &t->files);
-        if (!files) {
-            return NULL;
-        }
-        bpf_probe_read(&fdt, sizeof(fdt), &files->fdt);
-        if (!fdt) {
-            return NULL;
-        }
-        bpf_probe_read(&fd_array, sizeof(fd_array), &fdt->fd);
-        if (!fd_array) {
-            return NULL;
-        }
-        bpf_probe_read(&file, sizeof(file), &fd_array[dfd]);
-        if (!file) {
-            return NULL;
-        }
-        __builtin_memset(&fpath, 0, sizeof(fpath));
-        bpf_probe_read(&fpath, sizeof(fpath), &file->f_path);
-        bpf_probe_read(&base, sizeof(base), &fpath.dentry);
-    }
-    return base;
-}
-
-// Store the name of `dentry` itself into the first field and then walk up to
-// MAX_DEPTH-1 parents into the remaining ones. Used for *at() syscalls whose
-// pathname is relative to a base directory: unlike fill_parent_dirs() — which
-// starts from the *file* dentry and therefore skips it — the base directory
-// here is itself part of the path.
-static __always_inline void fill_dentry_chain(char *d1, char *d2, char *d3,
-                                              char *d4, struct dentry *dentry)
-{
-    if (!dentry) {
-        return;
-    }
-    struct qstr name = {};
-    bpf_probe_read(&name, sizeof(name), &dentry->d_name);
-    bpf_probe_read_str(d1, MAX_DIRNAME_LEN, name.name);
-
-    struct dentry *d_parent;
-    #pragma unroll
-    for (int i = 0; i < MAX_DEPTH - 1; i++)
-    {
-        if (bpf_probe_read(&d_parent, sizeof(d_parent), &dentry->d_parent) < 0) {
-            break;
-        }
-        if (d_parent == dentry) {
-            break;
-        }
-        // Clear the scratch qstr before every read: a failed read must not
-        // reuse the previous iteration's dentry name. The helper does zero
-        // dst on error, but do not depend on that implicit behaviour.
-        __builtin_memset(&name, 0, sizeof(name));
-        if (bpf_probe_read(&name, sizeof(name), &d_parent->d_name) < 0) {
-            break;
-        }
-        if (i == 0) {
-            bpf_probe_read_str(d2, MAX_DIRNAME_LEN, name.name);
-        } else if (i == 1) {
-            bpf_probe_read_str(d3, MAX_DIRNAME_LEN, name.name);
-        } else if (i == 2) {
-            bpf_probe_read_str(d4, MAX_DIRNAME_LEN, name.name);
-        }
-        dentry = d_parent;
-    }
-}
-
-// Destination-side dir1..dir4 chain for a rename.
-static __always_inline void fill_dir_chain(struct event *e, struct dentry *dentry)
-{
-    fill_dentry_chain(e->dir1, e->dir2, e->dir3, e->dir4, dentry);
-}
-
-// Source-side odir1..odir4 chain for a rename.
-static __always_inline void fill_odir_chain(struct event *e, struct dentry *dentry)
-{
-    fill_dentry_chain(e->odir1, e->odir2, e->odir3, e->odir4, dentry);
-}
-
-//for rm command
-SEC("tracepoint/syscalls/sys_enter_unlinkat")
-int enter_unlinkat(const struct trace_event_raw_sys_enter *ctx)
-{
-    struct task_struct* t;
-    struct task_struct* p;
-
-    struct event *e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-    e->flag = SYS_unlinkat;
-
-    t = (struct task_struct*)bpf_get_current_task();
-    bpf_probe_read(&e->pid, sizeof(e->pid), &t->tgid);
-    e->start_time = current_start_boottime(t);
-    bpf_probe_read(&e->cmd, sizeof(e->cmd), &t->comm);
-    bpf_probe_read(&p, sizeof(p), &t->real_parent);
-    bpf_probe_read(&e->ppid, sizeof(e->ppid), &p->tgid);
-    bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
-
-    // Without uid/gid every rm is attributed to root in the published
-    // JSON and in the exporter labels.
     u64 uid_gid = bpf_get_current_uid_gid();
     e->uid = (u32)uid_gid;
     e->gid = (u32)(uid_gid >> 32);
 
-    // 对于 unlinkat(int dfd, const char *pathname, int flags)
-    // args[0]: dfd (int)
-    // args[1]: pathname (const char *)
-    // args[2]: flags (int)
-    const char *pathname_ptr = (const char *)ctx->args[1];
-    bpf_probe_read_user_str(&e->filename, sizeof(e->filename), pathname_ptr);
-    // A relative pathname is resolved against its base directory (dfd, or the
-    // CWD when dfd is AT_FDCWD). Store that chain in dir1..dir4 so user space
-    // can rebuild the full path; absolute pathnames carry their own path and
-    // need no base directory.
-    if (e->filename[0] != '/') {
-        int dfd = (__s32)ctx->args[0];
-        fill_dir_chain(e, resolve_base_dentry(t, dfd));
-    }
-    #ifdef GALA_DEBUG
-    bpf_printk("unlinkat detected: pid=%u, ppid=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
-    return 0;
-}
-
-// Fill and submit an event for the destination file of a copy operation:
-// pid/ppid/cmd, inode and the path rebuilt from the dentry chain (dir1..dir4
-// hold the parent directories, filename the basename). Submitting inside this
-// helper avoids returning a ringbuf pointer across an inline boundary, which
-// causes clang 12 + Linux 5.10 verifier to explore a dead NULL-check branch
-// with an unreleased ringbuf reference.
-static __always_inline void emit_file_event(struct file *file, int flag)
-{
-    if (!file) {
-        return;
-    }
-
-    struct event *e = bpf_create_ringbuf();
-    if (!e) {
-        return;
-    }
-    e->flag = flag;
-
-    u64 uid_gid = bpf_get_current_uid_gid();
-    u32 uid = (u32)uid_gid;         // low 32 bit is UID
-    u32 gid = (u32)(uid_gid >> 32); // high 32 bit is GID
-    bpf_probe_read(&e->uid, sizeof(e->uid), &uid);
-    bpf_probe_read(&e->gid, sizeof(e->gid), &gid);
-
-    struct task_struct *t = (struct task_struct*)bpf_get_current_task();
-    struct task_struct *p = NULL;
-
-    //fill pid cmd ppid pcmd
-    e->start_time = current_start_boottime(t);
-    bpf_probe_read(&e->pid, sizeof(e->pid), &t->tgid);
-    bpf_probe_read(&e->cmd, sizeof(e->cmd), &t->comm);
-    bpf_probe_read(&p, sizeof(p), &t->real_parent);
-    if (p) {
-        bpf_probe_read(&e->ppid, sizeof(e->ppid), &p->tgid);
-        bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
-    }
-
-    //get file ino from struct file
-    struct inode *inode = NULL;
-    bpf_probe_read(&inode, sizeof(inode), &file->f_inode);
-    if (!inode) {
-        bpf_ringbuf_discard(e, 0);
-        return;
-    }
-    bpf_probe_read(&e->i_ino, sizeof(inode->i_ino), &inode->i_ino);
-
-    umode_t mode = 0;
-    bpf_probe_read(&mode, sizeof(mode), &inode->i_mode);
-    // a copy only modifies regular files (the VFS rejects anything else), so
-    // skip pipes, sockets and devices instead of reporting them
-    if ((mode & S_IFMT) != S_IFREG) {
-        bpf_ringbuf_discard(e, 0);
-        return;
-    }
-
-    //get filename from struct file
-    struct path path;
-    struct dentry *dentry = NULL;
-    struct qstr pathname;
-    __builtin_memset(&path, 0, sizeof(path));
-    __builtin_memset(&pathname, 0, sizeof(pathname));
-    bpf_probe_read(&path, sizeof(path), &file->f_path);
-    bpf_probe_read(&dentry, sizeof(dentry), &path.dentry);
-    if (!dentry) {
-        bpf_ringbuf_discard(e, 0);
-        return;
-    }
-    bpf_probe_read(&pathname, sizeof(pathname), &dentry->d_name);
-
-    fill_parent_dirs(e, dentry);
-
-    bpf_probe_read_str((void*)&e->filename, sizeof(e->filename), (const void*)pathname.name);
-    #ifdef GALA_DEBUG
-    bpf_printk("copy_file_range detected: PID=%u, PPID=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
-}
-
-//for copy command
-// copy_file_range(int fd_in, loff_t *off_in, int fd_out, loff_t *off_out, size_t len, unsigned int flags)
-// args[0]: fd_in (int)
-// args[1]: off_in (loff_t *)
-// args[2]: fd_out (int)
-// args[3]: off_out (loff_t *)
-// args[4]: len (size_t)
-// args[5]: flags (unsigned int)
-
-// Both capture paths are compiled in and user space enables exactly one of
-// them at startup based on the *running* kernel (see filetrace.cpp), so the
-// probe still works when the build headers and the running kernel differ.
-//
-// vfs_copy_file_range() is also called from kernel threads (e.g. nfsd), where
-// the current task is not the process that asked for the copy. Skip those so
-// the event is not attributed to a bogus kworker/nfsd pid.
-// ssize_t vfs_copy_file_range(struct file *file_in, loff_t pos_in,
-//                             struct file *file_out, loff_t pos_out,
-//                             size_t len, unsigned int flags)
-SEC("fentry/vfs_copy_file_range")
-int BPF_PROG(trace_copy_file_range, struct file *file_in, __u64 pos_in,
-             struct file *file_out, __u64 pos_out, __u64 len, __u32 flags)
-{
-    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    unsigned int tflags = 0;
-    bpf_probe_read(&tflags, sizeof(tflags), &t->flags);
-    if (tflags & PF_KTHREAD) {
-        return 0;
-    }
-
-    emit_file_event(file_out, SYS_copy_file_range);
-    return 0;
-}
-
-// Fallback for kernels where the fd table is reachable from task_struct.
-SEC("tracepoint/syscalls/sys_enter_copy_file_range")
-int copy_file_range(const struct trace_event_raw_sys_enter *ctx)
-{
-    int fd = (__s32)ctx->args[2];
-    // A negative fd would index fd_array[] out of bounds and could yield a
-    // bogus non-NULL struct file *, just like the write() path. Reject it
-    // before walking the fd table, consistent with resolve_base_dentry().
-    // No ringbuf record is reserved yet here, so a plain return suffices.
-    if (fd < 0) {
-        return 0;
-    }
-    struct task_struct *t = (struct task_struct*)bpf_get_current_task();
-
-    // Match the fentry variant: vfs_copy_file_range() is also reached from
-    // kernel threads (e.g. nfsd), where the current task is not the process
-    // that requested the copy. Do not attribute those events to a kworker.
-    unsigned int tflags = 0;
-    bpf_probe_read(&tflags, sizeof(tflags), &t->flags);
-    if (tflags & PF_KTHREAD) {
-        return 0;
-    }
-
-    struct files_struct *f = NULL;
-    struct fdtable *fdt = NULL;
-    struct file **fd_array = NULL;
-    struct file *file = NULL;
-    bpf_probe_read(&f, sizeof(f), &t->files);
-    if (f) {
-        bpf_probe_read(&fdt, sizeof(fdt), &f->fdt);
-    }
-    if (fdt) {
-        bpf_probe_read(&fd_array, sizeof(fd_array), &fdt->fd);
-    }
-    if (fd_array) {
-        bpf_probe_read(&file, sizeof(file), &fd_array[fd]);
-    }
-
-    emit_file_event(file, SYS_copy_file_range);
-    return 0;
-}
-
-static __always_inline int handle_rename(struct event *e,
-                                         const char *oldfilename_ptr,
-                                         const char *filename_ptr,
-                                         int olddfd,
-                                         int newdfd)
-{
-    struct task_struct* t;
-    struct task_struct* p;
-    u64 uid_gid = bpf_get_current_uid_gid();
-    u32 uid = (u32)uid_gid;
-    u32 gid = (u32)(uid_gid >> 32);
-    bpf_probe_read(&e->uid, sizeof(e->uid), &uid);
-    bpf_probe_read(&e->gid, sizeof(e->gid), &gid);
-
-    t = (struct task_struct*)bpf_get_current_task();
-    //bpf_probe_read(&e->pid, sizeof(e->pid), &t->tgid);
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    e->pid = pid_tgid >> 32;  // 获取 tgid（用户空间 PID）
-    bpf_get_current_comm(&e->cmd, sizeof(e->cmd));
-    e->start_time = current_start_boottime(t);
-    bpf_probe_read(&p, sizeof(p), &t->real_parent);
-    bpf_probe_read(&e->ppid, sizeof(e->ppid), &p->tgid);
-    bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
-
-    // A failed read leaves the corresponding string empty; user space then
-    // cannot match that side and (for a rename) falls back to the other one.
-    if (bpf_probe_read_user_str(&e->filename, sizeof(e->filename), filename_ptr) < 0) {
-        e->filename[0] = '\0';
-    }
-    if (bpf_probe_read_user_str(&e->oldfilename, sizeof(e->oldfilename), oldfilename_ptr) < 0) {
-        e->oldfilename[0] = '\0';
-    }
-
-    // For *at() variants (and the plain rename, whose paths are relative to
-    // the CWD) fill the matching directory chain so user space can rebuild
-    // the absolute old/new path. Absolute pathnames carry their own path and
-    // need no base directory; an empty pathname has nothing to resolve.
-    if (e->oldfilename[0] != '\0' && e->oldfilename[0] != '/') {
-        fill_odir_chain(e, resolve_base_dentry(t, olddfd));
-    }
-    if (e->filename[0] != '\0' && e->filename[0] != '/') {
-        fill_dir_chain(e, resolve_base_dentry(t, newdfd));
-    }
-    #ifdef GALA_DEBUG
-    bpf_printk("rename detected: handle_rename pid=%u, ppid=%u, cmd=%s\n", e->pid, e->ppid, e->cmd);
-    bpf_printk("Process calling handle_rename newfilename:%s\n", e->filename);
-    bpf_printk("Process calling handle_rename oldfilename:%s\n", e->oldfilename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
-    return 0;
-}
-
-//for sed command
-// rename(const char *oldpath, const char *newpath)
-// args[0]: oldpath (const char *)
-// args[1]: newpath (const char *)
-// Use __TARGET_ARCH_x86 which is passed via -D flag by the Makefile
-#ifdef __TARGET_ARCH_x86
-SEC("tracepoint/syscalls/sys_enter_rename")
-int rename(const struct trace_event_raw_sys_enter *ctx)
-{
-    struct event *e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-    e->flag = SYS_rename;
-
-    return handle_rename(e,
-                         (const char *)ctx->args[0],
-                         (const char *)ctx->args[1],
-                         AT_FDCWD,
-                         AT_FDCWD);
-}
-#endif
-// renameat(int olddirfd, const char *oldpath, int newdirfd, const char *newpath)
-// args[0]: olddirfd (int)
-// args[1]: oldpath (const char *)
-// args[2]: newdirfd (int)
-// args[3]: newpath (const char *)
-SEC("tracepoint/syscalls/sys_enter_renameat")
-int renameat(const struct trace_event_raw_sys_enter *ctx)
-{
-    struct event *e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-    e->flag = SYS_renameat;
-
-    return handle_rename(e,
-                         (const char *)ctx->args[1],
-                         (const char *)ctx->args[3],
-                         (__s32)ctx->args[0],
-                         (__s32)ctx->args[2]);
-}
-//for move
-/*  move oldfile newfile
-    f == newfile
-    #mv /tmp/hosts /etc/hosts
-    f == oldfile
-    #mv /tmp/hosts /etc
-    #mv /etc/hosts /tmp/hosts
-    #mv /etc/hosts /tmp/
-*/
-SEC("tracepoint/syscalls/sys_enter_renameat2")
-int renameat2(const struct trace_event_raw_sys_enter *ctx)
-{
-    struct event *e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-
-    e->flag = SYS_renameat2;
-
-    return handle_rename(e,
-                         (const char *)ctx->args[1],
-                         (const char *)ctx->args[3],
-                         (__s32)ctx->args[0],
-                         (__s32)ctx->args[2]);
-}
-// execve(const char *pathname, char *const argv[], char *const envp[])
-// args[0]: pathname (const char *)
-SEC("tracepoint/syscalls/sys_enter_execve")
-int enter_execve(struct trace_event_raw_sys_enter *ctx)
-{
-    struct pinfo_t p = {};
-    unsigned int pid;
-    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    //bpf_probe_read(&pid, sizeof(pid), &t->pid);
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    pid = pid_tgid >> 32; 
-    struct task_struct *p_parent;
-    bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
-    bpf_probe_read(&p.pid, sizeof(p.pid), &p_parent->tgid);
-    p.start_time = current_start_boottime(t);
-    p.parent_start_time = task_start_boottime(p_parent);
-
-    bpf_get_current_comm(&p.comm, sizeof(p.comm));
-    #ifdef GALA_DEBUG
-    bpf_printk("sys_enter_execve detected: pid=%u, ppid=%u, comm=%s\n", pid, p.pid, p.comm);
-    #endif
-    bpf_map_update_elem(&exec_map, &pid, &p, BPF_ANY);
-    return 0;
-
-}
-SEC("tracepoint/sched/sched_process_exec")
-int sched_process_exec(struct trace_event_raw_sched_process_exec *ctx)
-{
-    struct pinfo_t p = {};
-    unsigned int pid;
-    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    //bpf_probe_read(&pid, sizeof(pid), &t->pid);
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    pid = pid_tgid >> 32;  // 获取 tgid（用户空间 PID
-    struct task_struct *p_parent;
-    bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
-    bpf_probe_read(&p.pid, sizeof(p.pid), &p_parent->tgid);
-    p.start_time = current_start_boottime(t);
-    p.parent_start_time = task_start_boottime(p_parent);
-
-    bpf_get_current_comm(&p.comm, sizeof(p.comm));
-    #ifdef GALA_DEBUG
-    bpf_printk("sched_process_exec detected: pid=%u, ppid=%u, comm=%s\n", pid, p.pid, p.comm);
-    #endif
-    bpf_map_update_elem(&exec_map, &pid, &p, BPF_ANY);
-    return 0;
-}
-
-// Both write capture paths are compiled in and user space enables exactly one
-// of them at startup based on the *running* kernel (see filetrace.cpp), so the
-// probe still works when the build headers and the running kernel differ.
-//
-// Capture writes without resolving an fd: hook the VFS permission check
-// (invoked with MAY_WRITE for write operations), which already hands us the
-// backing struct file *. We then walk dentry->d_parent to rebuild the path,
-// exactly like the other handlers.
-#ifndef MAY_WRITE
-#define MAY_WRITE 2
-#endif
-
-SEC("fentry/security_file_permission")
-int BPF_PROG(trace_write, struct file *file, int mask)
-{
-    if (!(mask & MAY_WRITE))
-        return 0;
-
-    struct task_struct* t;
-    struct task_struct* p;
-    struct event *e;
-
-    t = (struct task_struct*)bpf_get_current_task();
-    // Skip kernel threads: security_file_permission() is also reached from
-    // e.g. nfsd, where the current task is not the writer to report.
-    unsigned int tflags = 0;
-    bpf_probe_read(&tflags, sizeof(tflags), &t->flags);
-    if (tflags & PF_KTHREAD) {
-        return 0;
-    }
-
-    e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-    e->flag = SYS_write;
-
-    u64 uid_gid = bpf_get_current_uid_gid();
-    u32 uid = (u32)uid_gid;
-    u32 gid = (u32)(uid_gid >> 32);
-    e->uid = uid;
-    e->gid = gid;
-    e->start_time = current_start_boottime(t);
-
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    e->pid = pid_tgid >> 32;
-    bpf_get_current_comm(&e->cmd, sizeof(e->cmd));
-    bpf_probe_read(&p, sizeof(p), &t->real_parent);
-    bpf_probe_read(&e->ppid, sizeof(e->ppid), &p->tgid);
-    bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
-
-    // Only regular files are interesting (skip pipes/sockets/devices)
-    struct inode *inode = NULL;
-    bpf_probe_read(&inode, sizeof(inode), &file->f_inode);
-    if (!inode) {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-    umode_t mode = 0;
-    bpf_probe_read(&mode, sizeof(mode), &inode->i_mode);
-    if ((mode & S_IFMT) != S_IFREG)
-    {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-    bpf_probe_read(&e->i_ino, sizeof(inode->i_ino), &inode->i_ino);
-
-    //get filename from struct file
-    struct path path;
-    struct dentry *dentry = NULL;
-    struct qstr pathname;
-    bpf_probe_read(&path, sizeof(path), &file->f_path);
-    bpf_probe_read(&dentry, sizeof(dentry), &path.dentry);
-    if (!dentry) {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-    bpf_probe_read(&pathname, sizeof(pathname), &dentry->d_name);
-
-    fill_parent_dirs(e, dentry);
-
-    bpf_probe_read_str((void*)&e->filename, sizeof(e->filename), (const void*)pathname.name);
-    #ifdef GALA_DEBUG
-    bpf_printk("sys_enter_write detected: pid=%u, ppid=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
-    return 0;
-}
-// Fallback for kernels where the fd table is reachable from task_struct.
-/*for vim echo ...
-write(int fd, const void *buf, size_t count)
-args[0]: fd (int)
-args[1]: buf (const void *)
-args[2]: count (size_t)*/
-SEC("tracepoint/syscalls/sys_enter_write")
-int write(const struct trace_event_raw_sys_enter *ctx)
-{
-    struct task_struct* t;
-    struct task_struct* p;
-    t = (struct task_struct*)bpf_get_current_task();
-    //skip kernel threads
-    unsigned int flags;
-    bpf_probe_read(&flags, sizeof(flags), &t->flags);
-    if (flags & PF_KTHREAD) 
-    {
-        return 0; 
-    }
-
-    struct event *e;
-    e = bpf_create_ringbuf();
-    if(!e) {
-        return 0;
-    }
-    e->flag = SYS_write;
-
-    u64 uid_gid = bpf_get_current_uid_gid();
-    u32 uid = (u32)uid_gid;         // low 32 bit is UID
-    u32 gid = (u32)(uid_gid >> 32); // high 32 bit is GID
-    bpf_probe_read(&e->uid, sizeof(e->uid), &uid);
-    bpf_probe_read(&e->gid, sizeof(e->gid), &gid);
-    int fd = (__s32)ctx->args[0];
-    // A negative fd would index fd_array[] out of bounds and could yield a
-    // bogus non-NULL struct file * that slips past the checks below. Reject
-    // it before walking the fd table, consistent with resolve_base_dentry().
-    if (fd < 0) {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-    e->start_time = current_start_boottime(t);
-
-    //get file struct from task_struct
-    struct files_struct *f = NULL;
-    struct fdtable *fdt = NULL;
-    struct file **fd_array = NULL;
-    struct file *file = NULL;
-    bpf_probe_read(&f, sizeof(f), &t->files);
-    if (f) {
-        bpf_probe_read(&fdt, sizeof(fdt), &f->fdt);
-    }
-    if (fdt) {
-        bpf_probe_read(&fd_array, sizeof(fd_array), &fdt->fd);
-    }
-    if (fd_array) {
-        bpf_probe_read(&file, sizeof(file), &fd_array[fd]);
-    }
-    // A NULL file (invalid fd, raced close, or a failed probe read along the
-    // chain) cannot yield an inode or a dentry: discard the reserved event
-    // instead of cascading failed reads through file->f_inode etc.
-    if (!file) {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-
-    //fill pid cmd ppid pcmd
-    //bpf_probe_read(&e->pid, sizeof(e->pid), &t->tgid);
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    e->pid = pid_tgid >> 32;  // 获取 tgid（用户空间 PID）
-    bpf_probe_read(&e->cmd, sizeof(e->cmd), &t->comm);
-    bpf_probe_read(&p, sizeof(p), &t->real_parent);
-    bpf_probe_read(&e->ppid, sizeof(e->ppid), &p->tgid);
-    bpf_probe_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
-
-    //get file ino from struct file
-    struct inode *inode = NULL;
-    bpf_probe_read(&inode, sizeof(inode), &file->f_inode);
-    if (!inode) {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-    bpf_probe_read(&e->i_ino, sizeof(inode->i_ino), &inode->i_ino);
-
-    umode_t mode = 0;
-    bpf_probe_read(&mode, sizeof(mode), &inode->i_mode);
-    //fixme mode is not always correct, in different kernel versions or architectures
-    if ((mode & S_IFMT) != S_IFREG)
-    {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-
-    //get filename from struct file
-    struct path path;
-    struct dentry *dentry = NULL;
-    struct qstr pathname;
-    bpf_probe_read(&path, sizeof(path), &file->f_path);
-    bpf_probe_read(&dentry, sizeof(dentry), &path.dentry);
-    if (!dentry) {
-        bpf_ringbuf_discard(e, 0);
-        return 0;
-    }
-    bpf_probe_read(&pathname, sizeof(pathname), &dentry->d_name);
-
-    fill_parent_dirs(e, dentry);
-
-    bpf_probe_read_str((void*)&e->filename, sizeof(e->filename), (const void*)pathname.name);
-    #ifdef GALA_DEBUG
-    bpf_printk("sys_enter_write detected: pid=%u, ppid=%u, file='%s'\n", e->pid, e->ppid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
-    return 0;
-}
-
-#ifndef ATTR_MODE
-#define ATTR_MODE      (1 << 0)
-#endif
-#ifndef ATTR_UID
-#define ATTR_UID       (1 << 1)
-#endif
-#ifndef ATTR_GID
-#define ATTR_GID       (1 << 2)
-#endif
-#ifndef ATTR_SIZE
-#define ATTR_SIZE      (1 << 3)
-#endif
-#ifndef ATTR_KILL_SUID
-#define ATTR_KILL_SUID (1 << 11)
-#endif
-#ifndef ATTR_KILL_SGID
-#define ATTR_KILL_SGID (1 << 12)
-#endif
-
-static __always_inline void emit_dentry_event(struct task_struct *t,
-                                              struct dentry *dentry,
-                                              struct inode *inode,
-                                              int flag)
-{
-    unsigned long ino = 0;
-    struct qstr dname = {};
-    if (bpf_core_read(&ino, sizeof(ino), &inode->i_ino) < 0) {
-        return;
-    }
-    if (bpf_core_read(&dname, sizeof(dname), &dentry->d_name) < 0 || !dname.name) {
-        return;
-    }
-
-    struct event *e = bpf_create_ringbuf();
-    if (!e) {
-        return;
-    }
-    e->flag = flag;
-
-    u64 uid_gid = bpf_get_current_uid_gid();
-    e->uid = (u32)uid_gid;
-    e->gid = (u32)(uid_gid >> 32);
-    e->pid = (u32)(bpf_get_current_pid_tgid() >> 32);
+    e->pid = bpf_get_current_pid_tgid() >> 32;
     e->start_time = current_start_boottime(t);
     bpf_get_current_comm(&e->cmd, sizeof(e->cmd));
 
@@ -847,94 +229,629 @@ static __always_inline void emit_dentry_event(struct task_struct *t,
         bpf_core_read(&e->ppid, sizeof(e->ppid), &p->tgid);
         bpf_core_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
     }
+}
 
-    e->i_ino = ino;
-    fill_parent_dirs(e, dentry);
-    if (bpf_probe_read_str(&e->filename, sizeof(e->filename), dname.name) < 0) {
-        bpf_ringbuf_discard(e, 0);
+// Walk (mnt, dentry) across mount boundaries up to (root_mnt, root_dentry),
+// appending reverse path components as [u8 len][bytes...] into dst[0..cap-1].
+// Caller guarantees dst has EVENT_PATH_CAP + EVENT_PATH_PAD writable bytes.
+static __always_inline __u8 walk_path_reverse(struct vfsmount *mnt,
+                                              struct dentry *dentry,
+                                              struct vfsmount *root_mnt,
+                                              struct dentry *root_dentry,
+                                              char *dst,
+                                              __u16 *out_len)
+{
+    __u32 pos = 0;
+    *out_len = 0;
+
+    if (!mnt || !dentry) {
+        return EVENT_PATH_ERROR;
+    }
+
+    for (int i = 0; i < EVENT_MAX_WALK_STEPS; i++) {
+        if (dentry == root_dentry && mnt == root_mnt) {
+            *out_len = (__u16)pos;
+            return EVENT_PATH_OK;
+        }
+
+        struct dentry *mnt_root = NULL;
+        if (bpf_core_read(&mnt_root, sizeof(mnt_root), &mnt->mnt_root) < 0 || !mnt_root) {
+            return EVENT_PATH_ERROR;
+        }
+
+        struct dentry *d_parent = NULL;
+        if (bpf_core_read(&d_parent, sizeof(d_parent), &dentry->d_parent) < 0 || !d_parent) {
+            return EVENT_PATH_ERROR;
+        }
+
+        if (dentry == mnt_root || dentry == d_parent) {
+            struct mount *m = real_mount(mnt);
+            struct mount *m_parent = NULL;
+            struct dentry *m_mp = NULL;
+            if (bpf_core_read(&m_parent, sizeof(m_parent), &m->mnt_parent) < 0 || !m_parent) {
+                return EVENT_PATH_ERROR;
+            }
+            if (m_parent == m) {
+                return EVENT_PATH_OUT_OF_ROOT;
+            }
+            if (bpf_core_read(&m_mp, sizeof(m_mp), &m->mnt_mountpoint) < 0 || !m_mp) {
+                return EVENT_PATH_ERROR;
+            }
+            dentry = m_mp;
+            mnt = &m_parent->mnt;
+            continue;
+        }
+
+        struct qstr d_name = {};
+        if (bpf_core_read(&d_name, sizeof(d_name), &dentry->d_name) < 0 || !d_name.name) {
+            return EVENT_PATH_ERROR;
+        }
+
+        __u32 len = d_name.len;
+        if (len == 0 || len > EVENT_MAX_COMP_LEN) {
+            return EVENT_PATH_TRUNCATED;
+        }
+
+        if (pos >= EVENT_PATH_CAP - 1) {
+            return EVENT_PATH_TRUNCATED;
+        }
+        if (len > EVENT_PATH_CAP - 1 - pos) {
+            return EVENT_PATH_TRUNCATED;
+        }
+
+        __u32 hdr_pos = pos;
+        barrier_var(hdr_pos);
+        hdr_pos &= (EVENT_PATH_CAP - 1);
+        dst[hdr_pos] = (char)len;
+
+        __u32 safe_pos = hdr_pos + 1;
+        barrier_var(safe_pos);
+        safe_pos &= (EVENT_PATH_CAP - 1);
+        __u32 safe_len = len;
+        barrier_var(safe_len);
+        safe_len &= 0xff;
+        if (safe_len == 0 || safe_pos + safe_len > EVENT_PATH_CAP) {
+            return EVENT_PATH_TRUNCATED;
+        }
+
+        if (bpf_probe_read_kernel(&dst[safe_pos], safe_len, d_name.name) < 0) {
+            return EVENT_PATH_ERROR;
+        }
+
+        pos = safe_pos + safe_len;
+        dentry = d_parent;
+    }
+
+    return EVENT_PATH_TRUNCATED;
+}
+
+// Resolve the base directory (mnt, dentry) for a *at() syscall: AT_FDCWD
+// resolves against process CWD; any non-negative dfd resolves via fd_array.
+static __always_inline int resolve_base_path(struct task_struct *t, int dfd,
+                                             struct vfsmount **out_mnt,
+                                             struct dentry **out_dentry)
+{
+    *out_mnt = NULL;
+    *out_dentry = NULL;
+
+    if (dfd == AT_FDCWD) {
+        struct fs_struct *fs = BPF_CORE_READ(t, fs);
+        if (!fs) {
+            return -1;
+        }
+        *out_mnt = BPF_CORE_READ(fs, pwd.mnt);
+        *out_dentry = BPF_CORE_READ(fs, pwd.dentry);
+    } else {
+        if (dfd < 0) {
+            return -1;
+        }
+        struct files_struct *files = BPF_CORE_READ(t, files);
+        struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+        struct file **fd_array = BPF_CORE_READ(fdt, fd);
+        struct file *file = NULL;
+        if (!fd_array || bpf_probe_read_kernel(&file, sizeof(file), &fd_array[dfd]) < 0 || !file) {
+            return -1;
+        }
+        *out_mnt = BPF_CORE_READ(file, f_path.mnt);
+        *out_dentry = BPF_CORE_READ(file, f_path.dentry);
+    }
+
+    if (!*out_mnt || !*out_dentry) {
+        return -1;
+    }
+    return 0;
+}
+
+// Populate one syscall pathname slot (absolute raw string or base_rev + rel).
+// start_off must be <= EVENT_PATH_CAP so dst has at least EVENT_PATH_CAP +
+// EVENT_PATH_PAD bytes available in event_scratch.
+static __always_inline void fill_user_path_slot(struct event *e,
+                                                struct event_path_meta *meta,
+                                                struct task_struct *t,
+                                                int dfd,
+                                                const char *user_ptr,
+                                                struct root_cfg *cfg)
+{
+    meta->offset = 0;
+    meta->len = 0;
+    meta->base_len = 0;
+    meta->flags = EVENT_PATH_F_RAW;
+    meta->status = EVENT_PATH_UNSET;
+
+    if (!user_ptr) {
+        meta->status = EVENT_PATH_ERROR;
         return;
     }
 
-    #ifdef GALA_DEBUG
-    bpf_printk("notify_change detected: flag=%d, pid=%u, file='%s'\n",
-               flag, e->pid, e->filename);
-    #endif
-    bpf_ringbuf_submit(e, 0);
+    char first = 0;
+    if (bpf_probe_read_user(&first, 1, user_ptr) < 0) {
+        meta->status = EVENT_PATH_ERROR;
+        return;
+    }
+    if (first == '\0') {
+        meta->status = EVENT_PATH_UNSET;
+        return;
+    }
+
+    __u32 start_off = e->payload_len;
+    if (start_off > EVENT_PATH_CAP) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+    barrier_var(start_off);
+    if (start_off > EVENT_PATH_CAP) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+    char *dst = e->payload + start_off;
+
+    if (first == '/') {
+        // bpf_probe_read_user_str() counts the NUL terminator in both size and
+        // return value, so read EVENT_PATH_CAP + 2 bytes to tell an exact
+        // EVENT_PATH_CAP-byte path (n == EVENT_PATH_CAP + 1) from truncation.
+        long n = bpf_probe_read_user_str(dst, EVENT_PATH_CAP + 2, user_ptr);
+        if (n < 0) {
+            meta->status = EVENT_PATH_ERROR;
+            return;
+        }
+        if (n <= 1) {
+            meta->status = EVENT_PATH_UNSET;
+            return;
+        }
+        if (n > EVENT_PATH_CAP + 1) {
+            meta->status = EVENT_PATH_TRUNCATED;
+            return;
+        }
+        __u16 str_len = (__u16)(n - 1);
+        meta->offset = (__u16)start_off;
+        meta->len = str_len;
+        meta->base_len = 0;
+        meta->flags = EVENT_PATH_F_RAW;
+        meta->status = EVENT_PATH_OK;
+        e->payload_len = start_off + str_len;
+        return;
+    }
+
+    // Relative pathname: resolve base directory first, then append raw rel arg.
+    struct vfsmount *base_mnt = NULL;
+    struct dentry *base_dentry = NULL;
+    if (resolve_base_path(t, dfd, &base_mnt, &base_dentry) < 0) {
+        meta->status = EVENT_PATH_ERROR;
+        return;
+    }
+
+    __u16 base_len = 0;
+    __u8 st = walk_path_reverse(base_mnt, base_dentry,
+                                (struct vfsmount *)cfg->root_mnt,
+                                (struct dentry *)cfg->root_dentry,
+                                dst, &base_len);
+    if (st != EVENT_PATH_OK) {
+        meta->status = st;
+        return;
+    }
+
+    if (base_len >= EVENT_PATH_CAP) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+    __u32 safe_base = base_len;
+    barrier_var(safe_base);
+    safe_base &= (EVENT_PATH_CAP - 1);
+    if (safe_base >= EVENT_PATH_CAP) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+
+    __u32 rem = EVENT_PATH_CAP - safe_base;
+    __u32 read_len = rem + 2;
+    barrier_var(read_len);
+    if (read_len < 3 || read_len > EVENT_PATH_CAP + 2) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+
+    long n = bpf_probe_read_user_str(dst + safe_base, read_len, user_ptr);
+    if (n < 0) {
+        meta->status = EVENT_PATH_ERROR;
+        return;
+    }
+    if (n <= 1) {
+        meta->status = EVENT_PATH_UNSET;
+        return;
+    }
+    if ((__u32)n >= read_len) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+    __u32 rel_len = (__u32)(n - 1);
+    if (safe_base + rel_len > EVENT_PATH_CAP) {
+        meta->status = EVENT_PATH_TRUNCATED;
+        return;
+    }
+
+    meta->offset = (__u16)start_off;
+    meta->base_len = (__u16)safe_base;
+    meta->len = (__u16)(safe_base + rel_len);
+    meta->flags = EVENT_PATH_F_BASE_REL;
+    meta->status = EVENT_PATH_OK;
+    e->payload_len = start_off + safe_base + rel_len;
 }
 
-static __always_inline int handle_notify_change(struct dentry *dentry, struct iattr *attr)
+// Common path for VFS file-based hooks (write & copy_file_range).
+static __always_inline int emit_file_event(struct file *file, int flag)
 {
-    if (!dentry || !attr) {
+    if (!file) {
         return 0;
     }
+
     struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    if (!t) {
+    unsigned int tflags = 0;
+    bpf_core_read(&tflags, sizeof(tflags), &t->flags);
+    if (tflags & PF_KTHREAD) {
         return 0;
     }
+
+    struct inode *inode = BPF_CORE_READ(file, f_inode);
+    if (!inode) {
+        return 0;
+    }
+    umode_t mode = BPF_CORE_READ(inode, i_mode);
+    if ((mode & S_IFMT) != S_IFREG) {
+        return 0;
+    }
+
+    struct root_cfg *cfg = NULL;
+    struct event *e = bpf_acquire_event(t, &cfg);
+    if (!e) {
+        return 0;
+    }
+
+    e->flag = flag;
+    fill_task_common(e, t);
+    bpf_core_read(&e->i_ino, sizeof(e->i_ino), &inode->i_ino);
+
+    struct vfsmount *f_mnt = BPF_CORE_READ(file, f_path.mnt);
+    struct dentry *f_dentry = BPF_CORE_READ(file, f_path.dentry);
+
+    __u16 data_len = 0;
+    __u8 status = walk_path_reverse(f_mnt, f_dentry,
+                                    (struct vfsmount *)cfg->root_mnt,
+                                    (struct dentry *)cfg->root_dentry,
+                                    e->payload, &data_len);
+    e->path.offset = 0;
+    e->path.len = (status == EVENT_PATH_OK) ? data_len : 0;
+    e->path.base_len = 0;
+    e->path.flags = EVENT_PATH_F_REV_COMPS;
+    e->path.status = status;
+    e->payload_len = e->path.len;
+
+    bpf_submit_event(e);
+    return 0;
+}
+
+// Common path for security_path_{truncate,chmod,chown} hooks, which receive
+// const struct path * (carrying both vfsmount and dentry) so cross-mount and
+// bind-mount paths reconstruct identically to write/copy_file_range.
+static __always_inline int emit_path_event(const struct path *path,
+                                           int flag,
+                                           bool allow_dir_lnk)
+{
+    if (!path) {
+        return 0;
+    }
+
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
     unsigned int tflags = 0;
     if (bpf_core_read(&tflags, sizeof(tflags), &t->flags) < 0 ||
         (tflags & PF_KTHREAD)) {
         return 0;
     }
 
-    unsigned int ia_valid = 0;
-    if (bpf_core_read(&ia_valid, sizeof(ia_valid), &attr->ia_valid) < 0) {
+    struct vfsmount *mnt = BPF_CORE_READ(path, mnt);
+    struct dentry *dentry = BPF_CORE_READ(path, dentry);
+    if (!mnt || !dentry) {
         return 0;
     }
 
-    bool is_truncate = (ia_valid & ATTR_SIZE) != 0;
-    bool is_chown = (ia_valid & (ATTR_UID | ATTR_GID)) != 0;
-    // Exclude kernel-internal SUID/SGID stripping during writes/chowns.
-    bool is_chmod = (ia_valid & ATTR_MODE) != 0 &&
-                    !(ia_valid & (ATTR_KILL_SUID | ATTR_KILL_SGID));
-    if (!is_truncate && !is_chown && !is_chmod) {
+    struct inode *inode = BPF_CORE_READ(dentry, d_inode);
+    if (!inode) {
         return 0;
     }
-
-    struct inode *inode = NULL;
-    if (bpf_core_read(&inode, sizeof(inode), &dentry->d_inode) < 0 || !inode) {
-        return 0;
-    }
-    umode_t mode = 0;
-    if (bpf_core_read(&mode, sizeof(mode), &inode->i_mode) < 0) {
-        return 0;
-    }
-    umode_t ft = mode & S_IFMT;
-
-    if (is_truncate && ft == S_IFREG) {
-        emit_dentry_event(t, dentry, inode, SYS_truncate);
-    }
-    if (ft == S_IFREG || ft == S_IFDIR || ft == S_IFLNK) {
-        if (is_chmod) {
-            emit_dentry_event(t, dentry, inode, SYS_chmod);
+    umode_t mode = BPF_CORE_READ(inode, i_mode);
+    umode_t ftype = mode & S_IFMT;
+    if (allow_dir_lnk) {
+        if (ftype != S_IFREG && ftype != S_IFDIR && ftype != S_IFLNK) {
+            return 0;
         }
-        if (is_chown) {
-            emit_dentry_event(t, dentry, inode, SYS_chown);
+    } else {
+        if (ftype != S_IFREG) {
+            return 0;
         }
     }
+
+    struct root_cfg *cfg = NULL;
+    struct event *e = bpf_acquire_event(t, &cfg);
+    if (!e) {
+        return 0;
+    }
+
+    e->flag = flag;
+    fill_task_common(e, t);
+    bpf_core_read(&e->i_ino, sizeof(e->i_ino), &inode->i_ino);
+
+    __u16 data_len = 0;
+    __u8 status = walk_path_reverse(mnt, dentry,
+                                    (struct vfsmount *)cfg->root_mnt,
+                                    (struct dentry *)cfg->root_dentry,
+                                    e->payload, &data_len);
+    e->path.offset = 0;
+    e->path.len = (status == EVENT_PATH_OK) ? data_len : 0;
+    e->path.base_len = 0;
+    e->path.flags = EVENT_PATH_F_REV_COMPS;
+    e->path.status = status;
+    e->payload_len = e->path.len;
+
+    bpf_submit_event(e);
     return 0;
 }
 
-// Linux >= 5.12 added a userns/idmap first argument to notify_change();
-// void * avoids depending on struct mnt_idmap on older build headers.
-SEC("fentry/notify_change")
-int BPF_PROG(trace_notify_change, void *idmap, struct dentry *dentry, struct iattr *attr)
+// Lookup struct file * from current task's fd table.
+static __always_inline struct file *lookup_task_file(struct task_struct *t, int fd)
 {
-    return handle_notify_change(dentry, attr);
+    if (fd < 0) {
+        return NULL;
+    }
+    struct files_struct *files = BPF_CORE_READ(t, files);
+    struct fdtable *fdt = BPF_CORE_READ(files, fdt);
+    struct file **fd_array = BPF_CORE_READ(fdt, fd);
+    struct file *file = NULL;
+    if (!fd_array || bpf_probe_read_kernel(&file, sizeof(file), &fd_array[fd]) < 0) {
+        return NULL;
+    }
+    return file;
 }
 
-SEC("kprobe/notify_change")
-int kprobe_notify_change_v2(struct pt_regs *ctx)
+// for rm command
+SEC("tracepoint/syscalls/sys_enter_unlinkat")
+int enter_unlinkat(const struct trace_event_raw_sys_enter *ctx)
 {
-    struct dentry *dentry = (struct dentry *)PT_REGS_PARM2(ctx);
-    struct iattr *attr = (struct iattr *)PT_REGS_PARM3(ctx);
-    return handle_notify_change(dentry, attr);
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct root_cfg *cfg = NULL;
+    struct event *e = bpf_acquire_event(t, &cfg);
+    if (!e) {
+        return 0;
+    }
+
+    e->flag = SYS_unlinkat;
+    fill_task_common(e, t);
+
+    int dfd = (__s32)ctx->args[0];
+    const char *pathname_ptr = (const char *)ctx->args[1];
+    fill_user_path_slot(e, &e->path, t, dfd, pathname_ptr, cfg);
+
+    bpf_submit_event(e);
+    return 0;
 }
 
-SEC("kprobe/notify_change")
-int kprobe_notify_change_v1(struct pt_regs *ctx)
+// for copy command (kernel >= 6.6)
+SEC("fentry/vfs_copy_file_range")
+int BPF_PROG(trace_copy_file_range, struct file *file_in, __u64 pos_in,
+             struct file *file_out, __u64 pos_out, __u64 len, __u32 flags)
 {
-    struct dentry *dentry = (struct dentry *)PT_REGS_PARM1(ctx);
-    struct iattr *attr = (struct iattr *)PT_REGS_PARM2(ctx);
-    return handle_notify_change(dentry, attr);
+    return emit_file_event(file_out, SYS_copy_file_range);
+}
+
+// Fallback for kernels where the fd table is reachable from task_struct.
+SEC("tracepoint/syscalls/sys_enter_copy_file_range")
+int copy_file_range(const struct trace_event_raw_sys_enter *ctx)
+{
+    int fd = (__s32)ctx->args[2];
+    if (fd < 0) {
+        return 0;
+    }
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct file *file = lookup_task_file(t, fd);
+    return emit_file_event(file, SYS_copy_file_range);
+}
+
+static __always_inline int handle_rename(int flag,
+                                         const char *oldfilename_ptr,
+                                         const char *filename_ptr,
+                                         int olddfd,
+                                         int newdfd)
+{
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct root_cfg *cfg = NULL;
+    struct event *e = bpf_acquire_event(t, &cfg);
+    if (!e) {
+        return 0;
+    }
+
+    e->flag = flag;
+    fill_task_common(e, t);
+
+    // Fill destination path first (offset 0, <= EVENT_PATH_CAP), then source
+    // path right after it (offset <= EVENT_PATH_CAP, total <= 2 * EVENT_PATH_CAP).
+    fill_user_path_slot(e, &e->path, t, newdfd, filename_ptr, cfg);
+    fill_user_path_slot(e, &e->old_path, t, olddfd, oldfilename_ptr, cfg);
+
+    bpf_submit_event(e);
+    return 0;
+}
+
+#ifdef __TARGET_ARCH_x86
+SEC("tracepoint/syscalls/sys_enter_rename")
+int rename(const struct trace_event_raw_sys_enter *ctx)
+{
+    return handle_rename(SYS_rename,
+                         (const char *)ctx->args[0],
+                         (const char *)ctx->args[1],
+                         AT_FDCWD,
+                         AT_FDCWD);
+}
+#endif
+
+SEC("tracepoint/syscalls/sys_enter_renameat")
+int renameat(const struct trace_event_raw_sys_enter *ctx)
+{
+    return handle_rename(SYS_renameat,
+                         (const char *)ctx->args[1],
+                         (const char *)ctx->args[3],
+                         (__s32)ctx->args[0],
+                         (__s32)ctx->args[2]);
+}
+
+SEC("tracepoint/syscalls/sys_enter_renameat2")
+int renameat2(const struct trace_event_raw_sys_enter *ctx)
+{
+    return handle_rename(SYS_renameat2,
+                         (const char *)ctx->args[1],
+                         (const char *)ctx->args[3],
+                         (__s32)ctx->args[0],
+                         (__s32)ctx->args[2]);
+}
+
+// execve/sched_process_exec maintain process ancestry cache; intentionally
+// unfiltered by mount namespace so parent process attribution stays intact.
+SEC("tracepoint/syscalls/sys_enter_execve")
+int enter_execve(struct trace_event_raw_sys_enter *ctx)
+{
+    struct pinfo_t p = {};
+    unsigned int pid;
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    unsigned long pid_tgid = bpf_get_current_pid_tgid();
+    pid = pid_tgid >> 32;
+    struct task_struct *p_parent = NULL;
+    bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
+    if (p_parent) {
+        bpf_probe_read(&p.pid, sizeof(p.pid), &p_parent->tgid);
+        p.parent_start_time = task_start_boottime(p_parent);
+    }
+    p.start_time = current_start_boottime(t);
+
+    bpf_get_current_comm(&p.comm, sizeof(p.comm));
+    bpf_map_update_elem(&exec_map, &pid, &p, BPF_ANY);
+    return 0;
+}
+
+SEC("tracepoint/sched/sched_process_exec")
+int sched_process_exec(struct trace_event_raw_sched_process_exec *ctx)
+{
+    struct pinfo_t p = {};
+    unsigned int pid;
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    unsigned long pid_tgid = bpf_get_current_pid_tgid();
+    pid = pid_tgid >> 32;
+    struct task_struct *p_parent = NULL;
+    bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
+    if (p_parent) {
+        bpf_probe_read(&p.pid, sizeof(p.pid), &p_parent->tgid);
+        p.parent_start_time = task_start_boottime(p_parent);
+    }
+    p.start_time = current_start_boottime(t);
+
+    bpf_get_current_comm(&p.comm, sizeof(p.comm));
+    bpf_map_update_elem(&exec_map, &pid, &p, BPF_ANY);
+    return 0;
+}
+
+#ifndef MAY_WRITE
+#define MAY_WRITE 2
+#endif
+
+SEC("fentry/security_file_permission")
+int BPF_PROG(trace_write, struct file *file, int mask)
+{
+    if (!(mask & MAY_WRITE)) {
+        return 0;
+    }
+    return emit_file_event(file, SYS_write);
+}
+
+SEC("tracepoint/syscalls/sys_enter_write")
+int write(const struct trace_event_raw_sys_enter *ctx)
+{
+    int fd = (__s32)ctx->args[0];
+    if (fd < 0) {
+        return 0;
+    }
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    struct file *file = lookup_task_file(t, fd);
+    return emit_file_event(file, SYS_write);
+}
+
+// Truncate / chmod / chown hooks via security_path_* (CONFIG_SECURITY_PATH=y).
+// Unlike notify_change(), these hooks receive const struct path * (vfsmount +
+// dentry) with a stable ABI across 5.10 and 6.6.
+SEC("fentry/security_path_truncate")
+int BPF_PROG(trace_path_truncate, const struct path *path)
+{
+    return emit_path_event(path, SYS_truncate, false);
+}
+
+// Linux >= 6.2 split ftruncate() and open(O_TRUNC) into security_file_truncate().
+SEC("fentry/security_file_truncate")
+int BPF_PROG(trace_file_truncate, struct file *file)
+{
+    return emit_file_event(file, SYS_truncate);
+}
+
+SEC("fentry/security_path_chmod")
+int BPF_PROG(trace_path_chmod, const struct path *path)
+{
+    return emit_path_event(path, SYS_chmod, true);
+}
+
+SEC("fentry/security_path_chown")
+int BPF_PROG(trace_path_chown, const struct path *path)
+{
+    return emit_path_event(path, SYS_chown, true);
+}
+
+SEC("kprobe/security_path_truncate")
+int kprobe_path_truncate(struct pt_regs *ctx)
+{
+    const struct path *path = (const struct path *)PT_REGS_PARM1(ctx);
+    return emit_path_event(path, SYS_truncate, false);
+}
+
+SEC("kprobe/security_file_truncate")
+int kprobe_file_truncate(struct pt_regs *ctx)
+{
+    struct file *file = (struct file *)PT_REGS_PARM1(ctx);
+    return emit_file_event(file, SYS_truncate);
+}
+
+SEC("kprobe/security_path_chmod")
+int kprobe_path_chmod(struct pt_regs *ctx)
+{
+    const struct path *path = (const struct path *)PT_REGS_PARM1(ctx);
+    return emit_path_event(path, SYS_chmod, true);
+}
+
+SEC("kprobe/security_path_chown")
+int kprobe_path_chown(struct pt_regs *ctx)
+{
+    const struct path *path = (const struct path *)PT_REGS_PARM1(ctx);
+    return emit_path_event(path, SYS_chown, true);
 }

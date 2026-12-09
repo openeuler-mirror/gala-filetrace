@@ -11,6 +11,7 @@
 #include <chrono>
 #include <vector>
 #include "exporter.hpp"
+#include "event_path.hpp"
 
 // Helper: build an event with the given fields
 static struct event make_event(unsigned int pid, unsigned int ppid,
@@ -25,11 +26,27 @@ static struct event make_event(unsigned int pid, unsigned int ppid,
     e.pid = pid;
     e.ppid = ppid;
     strncpy(e.cmd, cmd, sizeof(e.cmd) - 1);
-    strncpy(e.filename, filename, sizeof(e.filename) - 1);
-    if (dir1) strncpy(e.dir1, dir1, sizeof(e.dir1) - 1);
-    if (dir2) strncpy(e.dir2, dir2, sizeof(e.dir2) - 1);
-    if (dir3) strncpy(e.dir3, dir3, sizeof(e.dir3) - 1);
-    if (dir4) strncpy(e.dir4, dir4, sizeof(e.dir4) - 1);
+    std::string full;
+    if (filename && filename[0] == '/') {
+        full = filename;
+    } else {
+        const char *parts[] = {dir4, dir3, dir2, dir1, filename};
+        for (const char *part : parts) {
+            if (!part || part[0] == '\0' || (part[0] == '/' && part[1] == '\0')) {
+                continue;
+            }
+            if (!full.empty()) {
+                full.push_back('/');
+            }
+            full += part;
+        }
+        if (!full.empty() && full.front() != '/') {
+            full.insert(full.begin(), '/');
+        }
+    }
+    if (!full.empty()) {
+        event_set_raw_path(&e, false, full, EVENT_PATH_OK);
+    }
     e.flag = flag;
     e.uid = uid;
     e.gid = gid;
@@ -623,12 +640,12 @@ static void test_set_metrics_unknown_flag_else_branch()
     struct event e_max = make_event(2200, 1, "tool", "raw_name.txt", "dir1", "dir2",
                                     nullptr, nullptr, SYS_NR_MAX, 1000, 2000, 9700);
     exp.set_metrics(e_max);
-    assert_info_metric_labels(exp, e_max, "raw_name.txt", "unknown");
+    assert_info_metric_labels(exp, e_max, "/dir2/dir1/raw_name.txt", "unknown");
 
     struct event e_neg = make_event(2201, 1, "tool", "neg_flag.txt", "etc", nullptr,
                                     nullptr, nullptr, -1, 1001, 2001, 9701);
     exp.set_metrics(e_neg);
-    assert_info_metric_labels(exp, e_neg, "neg_flag.txt", "unknown");
+    assert_info_metric_labels(exp, e_neg, "/etc/neg_flag.txt", "unknown");
 
     // Explicit reported_file still overrides even for an unknown flag.
     struct event e_override = make_event(2202, 1, "tool", "ignored.txt", "etc", nullptr,

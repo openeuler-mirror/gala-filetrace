@@ -316,6 +316,8 @@ Example response:
       "cmd": "vim",
       "flag": 5,
       "syscall": "sys_enter_write",
+      "file": "/etc/hosts",
+      "old_file": "",
       "filename": "hosts",
       "oldfilename": "",
       "dir1": "etc",

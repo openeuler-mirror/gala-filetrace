@@ -1,4 +1,5 @@
 #include  "post.hpp"
+#include "event_path.hpp"
 #include "logger.hpp"
 #include <algorithm>
 #include <cstring>
@@ -550,8 +551,8 @@ int PostData::process_event(struct event e)
         return 0;
     }
     #ifdef GALA_DEBUG
-    std::cout << "Command: " << e.cmd << ", PID: " << e.pid << ",filename: "
-              << std::string(e.filename)
+    std::cout << "Command: " << e.cmd << ", PID: " << e.pid << ", file: "
+              << event_primary_path(&e)
               << ", func: " << nr_map[e.flag] << std::endl;
     #endif
     if (verbose) {
@@ -704,30 +705,60 @@ void PostData::publish_worker_loop()
     curl_easy_cleanup(curl);
 }
 
-void PostData::print_event(const struct event *event) 
+void PostData::print_event(const struct event *event)
 {
+    const std::string fullpath = get_full_path(event);
+    const std::string oldpath = get_old_full_path(event);
+    const char *syscall_name = (event->flag >= 0 && event->flag < SYS_NR_MAX)
+                                   ? nr_map[event->flag] : "unknown";
     std::cout << "Event Details:" << std::endl;
     std::cout << "PID: " << event->pid << ", PPID: " << event->ppid << ", ";
     std::cout << "Command: " << event->cmd << ", ";
-    std::cout << "Syscall: " << nr_map[event->flag] << ", ";
-    std::cout << "Filename: " << event->filename << ", ";
-    std::cout << "Old Filename: " << event->oldfilename << ", ";
-    std::cout << "Directory1: " << event->dir1 
-              << ", Directory2: " << event->dir2 
-              << ", Directory3: " << event->dir3 
-              << ", Directory4: " << event->dir4 
-              << std::endl;
-    LOG_INFO("Event Details: PID: " + std::to_string(event->pid) + 
-                 ", PPID: " + std::to_string(event->ppid) + 
-                 ", Command: " + std::string(event->cmd) + 
-                 ", Syscall: " + std::string(nr_map[event->flag]) + 
-                 ", Filename: " + std::string(event->filename) + 
-                 ", Old Filename: " + std::string(event->oldfilename) + 
-                 ", Directory1: " + std::string(event->dir1) + 
-                 ", Directory2: " + std::string(event->dir2) + 
-                 ", Directory3: " + std::string(event->dir3) + 
-                 ", Directory4: " + std::string(event->dir4));
+    std::cout << "Syscall: " << syscall_name << ", ";
+    std::cout << "File: " << fullpath << ", ";
+    std::cout << "Old File: " << oldpath << std::endl;
+    LOG_INFO("Event Details: PID: " + std::to_string(event->pid) +
+                 ", PPID: " + std::to_string(event->ppid) +
+                 ", Command: " + std::string(event->cmd) +
+                 ", Syscall: " + std::string(syscall_name) +
+                 ", File: " + fullpath +
+                 ", Old File: " + oldpath);
 }
+static bool is_raw_syscall_path(int flag, const struct event_path_meta &meta)
+{
+    if (meta.status != EVENT_PATH_OK || meta.flags != EVENT_PATH_F_RAW) {
+        return false;
+    }
+    return flag == SYS_unlinkat ||
+           flag == SYS_rename ||
+           flag == SYS_renameat ||
+           flag == SYS_renameat2;
+}
+
+static void extract_legacy_dirs(const std::string &fullpath, std::string (&dirs)[4])
+{
+    size_t end = fullpath.find_last_of('/');
+    if (end == std::string::npos) {
+        return;
+    }
+    int idx = 0;
+    while (end > 0 && idx < 4) {
+        while (end > 0 && fullpath[end] == '/') {
+            --end;
+        }
+        if (end == 0 && fullpath[0] == '/') {
+            break;
+        }
+        size_t start = fullpath.find_last_of('/', end);
+        size_t seg_start = (start == std::string::npos) ? 0 : start + 1;
+        dirs[idx++] = fullpath.substr(seg_start, end - seg_start + 1);
+        if (start == std::string::npos || start == 0) {
+            break;
+        }
+        end = start - 1;
+    }
+}
+
 void PostData::cache_event(const struct event *event)
 {
     LOG_DEBUG("Caching event for API access.");
@@ -737,29 +768,37 @@ void PostData::cache_event(const struct event *event)
     }
     try {
         json j;
-        // These strings are copied straight from kernel memory (dentry names
-        // and task->comm). json::dump() rejects invalid UTF-8, and the
-        // /monitor_file_status handler serializes this queue outside any
-        // try/catch, so one malformed name could break the API response.
-        // Sanitize on ingestion, just as convert_to_string() does for the
-        // published payload.
+        const std::string fullpath = get_full_path(event);
+        const std::string oldpath = get_old_full_path(event);
+        const char *syscall_name = (event->flag >= 0 && event->flag < SYS_NR_MAX)
+                                       ? nr_map[event->flag] : "unknown";
         j["pid"] = event->pid;
         j["ppid"] = event->ppid;
         j["cmd"] = sanitize_utf8(std::string(event->cmd));
         j["flag"] = event->flag;
-        j["syscall"] = std::string(nr_map[event->flag]);
-        j["filename"] = sanitize_utf8(std::string(event->filename));
-        j["oldfilename"] = sanitize_utf8(std::string(event->oldfilename));
-        j["dir1"] = sanitize_utf8(std::string(event->dir1));
-        j["dir2"] = sanitize_utf8(std::string(event->dir2));
-        j["dir3"] = sanitize_utf8(std::string(event->dir3));
-        j["dir4"] = sanitize_utf8(std::string(event->dir4));
+        j["syscall"] = std::string(syscall_name);
+        j["file"] = sanitize_utf8(fullpath);
+        j["old_file"] = sanitize_utf8(oldpath);
+
+        const bool raw_path = is_raw_syscall_path(event->flag, event->path);
+        const bool raw_old = is_raw_syscall_path(event->flag, event->old_path);
+        j["filename"] = sanitize_utf8(raw_path ? fullpath : event_path_basename(fullpath));
+        j["oldfilename"] = sanitize_utf8(raw_old ? oldpath : event_path_basename(oldpath));
+
+        std::string dirs[4];
+        if (!raw_path) {
+            extract_legacy_dirs(fullpath, dirs);
+        }
+        j["dir1"] = sanitize_utf8(dirs[0]);
+        j["dir2"] = sanitize_utf8(dirs[1]);
+        j["dir3"] = sanitize_utf8(dirs[2]);
+        j["dir4"] = sanitize_utf8(dirs[3]);
         {
             std::lock_guard<std::mutex> lk(event_queue_mutex);
             if (event_queue.size() >= static_cast<size_t>(max_event_queue_size)) {
-                event_queue.pop(); 
+                event_queue.pop();
             }
-            event_queue.push(std::move(j)); 
+            event_queue.push(std::move(j));
         }
     } catch (const std::exception &ex) {
         LOG_ERROR(std::string("Failed to build event queue JSON: ") + ex.what());
@@ -886,7 +925,7 @@ std::string PostData::convert_to_string(struct event &e)
         json_data["file"] = sanitize_utf8(get_reported_path(&e, &oldpath));
         json_data["old_file"] = sanitize_utf8(oldpath);
     } else {
-        json_data["file"] = sanitize_utf8(std::string(e.filename));
+        json_data["file"] = sanitize_utf8(get_full_path(&e));
     }
     json_data["user"] = sanitize_utf8(username);
     json_data["group"] = sanitize_utf8(groupname);
@@ -981,14 +1020,14 @@ bool PostData::is_valid_event(struct event &e)
     }
     switch (e.flag) {
         case SYS_unlinkat:
-            // Non-rename events carry the basename in filename; dotfiles and
-            // empty names are still filtered here.
-            if (!is_valid_filename(e.filename)) {
+        case SYS_copy_file_range:
+        case SYS_write:
+            fullpath = get_full_path(&e);
+            if (!is_valid_filename(event_path_basename(fullpath))) {
                 return false;
             }
-            fullpath = get_full_path(&e);
-            if(!compare_config_file(conf_list, fullpath)) {
-                return false; 
+            if (!compare_config_file(conf_list, fullpath)) {
+                return false;
             }
             break;
         case SYS_rename:
@@ -996,9 +1035,8 @@ bool PostData::is_valid_event(struct event &e)
         case SYS_renameat2: {
             // Either side of the rename may be the monitored file: moving a
             // monitored file away must be reported too, not only overwrites.
-            // Do NOT gate this on is_valid_filename(e.filename): a destina-
-            // tion such as "." (``mv /etc/hosts .``) or a dotfile is a valid
-            // rename target and the source may be the monitored path.
+            // Each side is decoded independently; only sides with EVENT_PATH_OK
+            // yield a non-empty path.
             std::string oldpath = get_old_full_path(&e);
             std::string newpath = get_full_path(&e);
             if (!compare_config_file(conf_list, newpath) &&
@@ -1007,34 +1045,17 @@ bool PostData::is_valid_event(struct event &e)
             }
             break;
         }
-        // copy_file_range and write only carry the basename in filename and
-        // rebuild the path from dir1..dir4, so they must be matched against
-        // the full path - a basename never equals an entry of conf_list, which
-        // holds absolute paths.
-        case SYS_copy_file_range:
-        case SYS_write:
-            if (!is_valid_filename(e.filename)) {
-                return false;
-            }
-            fullpath = get_full_path(&e);
-            if(!compare_config_file(conf_list, fullpath)) {
-                return false; 
-            }
-            break;
         case SYS_truncate:
         case SYS_chmod:
         case SYS_chown:
             // Allow explicitly monitored dotfiles/dotdirs (e.g. .env, .ssh).
-            if (e.filename[0] == '\0') {
-                return false;
-            }
             fullpath = get_full_path(&e);
-            if (!compare_config_file(conf_list, fullpath)) {
+            if (fullpath.empty() || !compare_config_file(conf_list, fullpath)) {
                 return false;
             }
             break;
         default:
-            return false; 
+            return false;
     }
     return true; 
 }
@@ -1207,49 +1228,16 @@ std::string PostData::get_groupname_by_gid(unsigned int &gid)
     return std::to_string(gid);
 }
 
-// dir:/dir4/dir3/dir2/dir1/filename
-std::string PostData::get_full_path(const struct event *event) 
+std::string PostData::get_full_path(const struct event *event)
 {
-    std::string fullpath;
-    const char *parts[] = {event->dir4, event->dir3, event->dir2, event->dir1, event->filename};
-    for (const char *part : parts) {
-        if (part[0] == '\0' || (part[0] == '/' && part[1] == '\0')) {
-            continue;
-        }
-        if (!fullpath.empty()) {
-            fullpath.push_back('/');
-        }
-        fullpath += part;
-    }
-
-    if (!fullpath.empty() && fullpath.front() != '/') {
-        fullpath.insert(fullpath.begin(), '/');
-    }
-
+    std::string fullpath = event_primary_path(event);
     LOG_INFO("Constructed full path: " + fullpath);
     return fullpath;
 }
 
-// dir:/odir4/odir3/odir2/odir1/oldfilename — the old-path counterpart of
-// get_full_path(), used to match the source side of a rename.
 std::string PostData::get_old_full_path(const struct event *event)
 {
-    std::string fullpath;
-    const char *parts[] = {event->odir4, event->odir3, event->odir2, event->odir1, event->oldfilename};
-    for (const char *part : parts) {
-        if (part[0] == '\0' || (part[0] == '/' && part[1] == '\0')) {
-            continue;
-        }
-        if (!fullpath.empty()) {
-            fullpath.push_back('/');
-        }
-        fullpath += part;
-    }
-
-    if (!fullpath.empty() && fullpath.front() != '/') {
-        fullpath.insert(fullpath.begin(), '/');
-    }
-
+    std::string fullpath = event_old_path(event);
     LOG_INFO("Constructed old full path: " + fullpath);
     return fullpath;
 }
@@ -1277,9 +1265,8 @@ std::string PostData::get_reported_path(const struct event *event,
         case SYS_truncate:
         case SYS_chmod:
         case SYS_chown:
-            return get_full_path(event);
         default:
-            return event->filename;
+            return get_full_path(event);
     }
 }
 
