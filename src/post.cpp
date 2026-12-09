@@ -1430,21 +1430,16 @@ void PostData::stop_http_server()
 {
     std::unique_lock<std::mutex> lk(http_server_mutex);
     http_server_stop_requested.store(true);
-    if (http_server == nullptr) {
-        // The worker has not published its server yet. It re-checks this flag
-        // while holding the mutex just before publishing, so it will return
-        // without listening.
-        return;
-    }
-    // The pointer is published, so the worker is committed to calling
-    // listen(). stop() may be a no-op if the listening socket does not exist
-    // yet, and is_running() is not a reliable "socket is ready" indicator
-    // (its meaning differs between cpp-httplib versions). Stop repeatedly
-    // until the worker's guard clears the pointer: a running server is
-    // stopped on the first call, a not-yet-listening one on a later call. The
-    // sleep also lets the worker take the mutex to clear the pointer.
-    while (http_server != nullptr) {
-        http_server->stop();
+    while (http_server != nullptr && !http_server_stopped) {
+        if (http_server->is_running()) {
+            // cpp-httplib keeps is_running() true until listen() unwinds, while
+            // stop() immediately clears svr_sock_ and asserts it is still valid
+            // on entry; calling stop() at most once per server instance avoids
+            // aborting on a second call.
+            http_server->stop();
+            http_server_stopped = true;
+            return;
+        }
         lk.unlock();
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
         lk.lock();
@@ -1512,15 +1507,14 @@ void PostData::start_http_server()
     struct HttpServerGuard {
         std::mutex &mtx;
         httplib::Server *&ptr;
+        bool &stopped;
         ~HttpServerGuard() {
             std::lock_guard<std::mutex> lk(mtx);
             ptr = nullptr;
+            stopped = false;
         }
-    } guard{http_server_mutex, http_server};
+    } guard{http_server_mutex, http_server, http_server_stopped};
 
-    // Keep the window between publishing the pointer and entering listen()
-    // small: stop_http_server() handles the remainder by retrying stop()
-    // until the worker clears the pointer.
     LOG_INFO("Starting HTTP server at " + server + ":" + std::to_string(port));
     {
         std::lock_guard<std::mutex> lk(http_server_mutex);
@@ -1528,6 +1522,7 @@ void PostData::start_http_server()
             return;
         }
         http_server = &svr;
+        http_server_stopped = false;
     }
     svr.listen(this->server.c_str(), this->port);
 }
