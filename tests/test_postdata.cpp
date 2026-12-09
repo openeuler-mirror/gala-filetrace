@@ -2027,6 +2027,56 @@ int main()
             assert(!srv_nocache.is_http_server_running());
         }
 
+        // Case 3: stop_http_server() is idempotent across repeated and concurrent
+        // calls before and after the server thread exits.
+        {
+            PostData srv_idem;
+            srv_idem.server = "127.0.0.1";
+            srv_idem.port = allocate_free_port();
+
+            std::thread srv_thread(&PostData::start_http_server, &srv_idem);
+            assert(wait_for_server(srv_idem));
+
+            std::thread stopper1(&PostData::stop_http_server, &srv_idem);
+            std::thread stopper2(&PostData::stop_http_server, &srv_idem);
+            srv_idem.stop_http_server();
+            stopper1.join();
+            stopper2.join();
+            srv_thread.join();
+            srv_idem.stop_http_server();
+            assert(!srv_idem.is_http_server_running());
+        }
+
+        // Case 4: stopping immediately after spawning the server thread (across
+        // varying startup delays) must neither abort nor hang.
+        {
+            const int delays_us[] = {0, 0, 50, 200, 500, 1000, 2000, 5000};
+            for (int delay_us : delays_us) {
+                PostData srv_fast;
+                srv_fast.server = "127.0.0.1";
+                srv_fast.port = allocate_free_port();
+
+                std::thread srv_thread(&PostData::start_http_server, &srv_fast);
+                if (delay_us > 0) {
+                    std::this_thread::sleep_for(std::chrono::microseconds(delay_us));
+                }
+                srv_fast.stop_http_server();
+                srv_fast.stop_http_server();
+                srv_thread.join();
+                assert(!srv_fast.is_http_server_running());
+            }
+        }
+
+        // Case 5: stop requested before start_http_server() returns immediately.
+        {
+            PostData srv_prestop;
+            srv_prestop.server = "127.0.0.1";
+            srv_prestop.port = allocate_free_port();
+            srv_prestop.stop_http_server();
+            srv_prestop.start_http_server();
+            assert(!srv_prestop.is_http_server_running());
+        }
+
         std::cout << "  PASS: start_http_server unit tests" << std::endl;
     }
 

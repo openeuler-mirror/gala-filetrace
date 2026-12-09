@@ -51,8 +51,8 @@ class PostData {
         int cache_timeout_seconds;
         std::string log_level;
         std::string log_file;
-        bool verbose;
-        bool cache_data;
+        bool verbose = false;
+        bool cache_data = false;
         std::string monitor_file_path;
         int max_event_queue_size;
         int max_dir_level;
@@ -136,6 +136,7 @@ class PostData {
         size_t log_size;
         std::mutex http_server_mutex;
         httplib::Server *http_server = nullptr;
+        bool http_server_stopped = false;
         std::atomic<bool> http_server_stop_requested{false};
         // Joinable handle for the thread started in the constructor. The
         // destructor stops the server and joins it so the handlers (which
