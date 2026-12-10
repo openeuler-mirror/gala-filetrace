@@ -571,7 +571,6 @@ int PostData::send(struct event e)
     LOG_DEBUG("Send event to Aops.");
     std::string reported_file = get_reported_path(&e);
     exporter_ptr->set_metrics(e, reported_file);
-    print_event(&e);
     std::string data = convert_to_string(e);
     if (data.empty()) {
         LOG_ERROR("Failed to convert event to JSON string.");
