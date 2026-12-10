@@ -1,3 +1,6 @@
+#ifndef EXPORTER_HPP
+#define EXPORTER_HPP
+
 #include <iostream>
 #include <memory>
 #include <string>
@@ -6,6 +9,8 @@
 #include <chrono>
 #include <atomic>
 #include <mutex>
+#include <functional>
+#include <ctime>
 
 #include <prometheus/registry.h>
 #include <prometheus/exposer.h>
@@ -17,11 +22,11 @@
 #include "logger.hpp"
 #include "filetrace.h"
 
-using namespace std;
-
 class PrometheusExporter {
 public:
-    PrometheusExporter(const std::string& address, int cache_timeout_seconds);
+    using ClockFn = std::function<std::time_t()>;
+    PrometheusExporter(const std::string& address, int cache_timeout_seconds,
+                       ClockFn clock_fn = {});
     ~PrometheusExporter();
     prometheus::Counter& add_counter(const std::string& name,
                                     const std::string& help,
@@ -55,8 +60,6 @@ public:
     // Test-only view of the live identity count (cache internals are private).
     size_t gauge_cache_size_for_test() const { return gauge_cache.size(); }
     std::string get_full_path(const struct event *event);
-    //add a thread check cache gauge timeout and remove it after some time
-    prometheus::Gauge* thread_check_cache_gauge = nullptr;
     //loop to check cache timeout every minute
     void task_gauge_cache_timeout();
     int cache_timeout_seconds;
@@ -72,6 +75,8 @@ private:
     // the families and the caches. Caller must hold gauge_cache_mutex.
     void evict_series_locked(const std::string& key);
 
+    std::time_t now_seconds() const { return clock_fn_(); }
+    ClockFn clock_fn_;
     std::unique_ptr<prometheus::Exposer> exposer;
     prometheus::Family<prometheus::Gauge>* info_gauge_family = nullptr;
     // The last-access time is a metric VALUE in its own right (never a label),
@@ -84,3 +89,4 @@ private:
     std::map<std::string, std::string> gauge_cache_timestamps;
     std::mutex gauge_cache_mutex;
 };
+#endif // EXPORTER_HPP

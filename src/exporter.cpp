@@ -1,9 +1,12 @@
 #include "exporter.hpp"
 #include "event_path.hpp"
+#include <cstring>
 
 
-PrometheusExporter::PrometheusExporter(const std::string& address, int cache_timeout_seconds) 
-    : cache_timeout_seconds(cache_timeout_seconds)
+PrometheusExporter::PrometheusExporter(const std::string& address, int cache_timeout_seconds,
+                                       ClockFn clock_fn) 
+    : cache_timeout_seconds(cache_timeout_seconds),
+      clock_fn_(clock_fn ? std::move(clock_fn) : []() { return std::time(nullptr); })
 {
     LOG_INFO("Initializing PrometheusExporter with address: " + address);
     if(address.empty()) {
@@ -139,7 +142,7 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
     
     std::map<std::string, std::string> base_labels = {
         {"operation", operation},
-        {"cmd", e.cmd},
+        {"cmd", std::string(e.cmd, strnlen(e.cmd, sizeof(e.cmd)))},
     };
     
     if (file_access_counter != nullptr) {
@@ -159,8 +162,9 @@ void PrometheusExporter::set_metrics(struct event& e, const std::string& reporte
     // so a per-event timestamp would register a brand-new series every time and
     // grow cardinality without bound. "When" is exported as the VALUE of a
     // separate filetrace_info_last_access_seconds gauge instead (see below).
-    const std::string time_now = std::to_string(std::time(nullptr));
-    const double access_time = static_cast<double>(std::time(nullptr));
+    const std::time_t now = now_seconds();
+    const std::string time_now = std::to_string(now);
+    const double access_time = static_cast<double>(now);
 
     // The cache key is the full, ts-free label set. This is the series
     // identity: a key hit means the labels are already exactly what we want,
@@ -238,7 +242,7 @@ void PrometheusExporter::task_gauge_cache_timeout() {
             const std::string key = it->first;      // copy: evict erases this element
             auto next = it; ++next;                 // successor survives the erase
             std::time_t timestamp = std::stol(it->second);
-            std::time_t now = std::time(nullptr);
+            std::time_t now = now_seconds();
             if (now - timestamp > cache_timeout_seconds) {
                 // Do not print per key while holding the mutex: on a busy host
                 // this amplifies both lock contention and /metrics scrape delay.

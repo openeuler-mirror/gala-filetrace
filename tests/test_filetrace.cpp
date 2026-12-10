@@ -81,16 +81,31 @@ static const ProcStat *find_proc(const StatsSnapshot &snap, unsigned int pid)
     return nullptr;
 }
 
+struct FiletraceTempDir {
+    std::string path;
+    FiletraceTempDir() {
+        char tmpl[] = "/tmp/gala_test_filetrace_XXXXXX";
+        char *dir = mkdtemp(tmpl);
+        assert(dir != nullptr);
+        path = dir;
+    }
+    ~FiletraceTempDir() {
+        std::error_code ec;
+        std::filesystem::remove_all(path, ec);
+    }
+};
+
 static int run_filetrace_handle_event_tests()
 {
     std::cout << "Running filetrace handle_event unit tests..." << std::endl;
 
-    Logger::init("/tmp/gala_test_filetrace.log", "info", 0);
+    FiletraceTempDir tmp_dir;
+    Logger::init(tmp_dir.path + "/filetrace.log", "info", 0);
 
     PostData post;
     // Single owner: PostData deletes exporter_ptr in its destructor, matching
     // the real exporter_start() path (no second unique_ptr owner).
-    post.exporter_ptr = new PrometheusExporter("127.0.0.1:19300", 30);
+    post.exporter_ptr = new PrometheusExporter("127.0.0.1:0", 30);
     post.cache_data = true;
     post.max_event_queue_size = 100;
     post.verbose = false;

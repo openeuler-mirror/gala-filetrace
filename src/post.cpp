@@ -551,7 +551,8 @@ int PostData::process_event(struct event e)
         return 0;
     }
     #ifdef GALA_DEBUG
-    std::cout << "Command: " << e.cmd << ", PID: " << e.pid << ", file: "
+    std::cout << "Command: " << std::string(e.cmd, strnlen(e.cmd, sizeof(e.cmd)))
+              << ", PID: " << e.pid << ", file: "
               << event_primary_path(&e)
               << ", func: " << nr_map[e.flag] << std::endl;
     #endif
@@ -711,15 +712,16 @@ void PostData::print_event(const struct event *event)
     const std::string oldpath = get_old_full_path(event);
     const char *syscall_name = (event->flag >= 0 && event->flag < SYS_NR_MAX)
                                    ? nr_map[event->flag] : "unknown";
+    const std::string cmd(event->cmd, strnlen(event->cmd, sizeof(event->cmd)));
     std::cout << "Event Details:" << std::endl;
     std::cout << "PID: " << event->pid << ", PPID: " << event->ppid << ", ";
-    std::cout << "Command: " << event->cmd << ", ";
+    std::cout << "Command: " << cmd << ", ";
     std::cout << "Syscall: " << syscall_name << ", ";
     std::cout << "File: " << fullpath << ", ";
     std::cout << "Old File: " << oldpath << std::endl;
     LOG_INFO("Event Details: PID: " + std::to_string(event->pid) +
                  ", PPID: " + std::to_string(event->ppid) +
-                 ", Command: " + std::string(event->cmd) +
+                 ", Command: " + cmd +
                  ", Syscall: " + std::string(syscall_name) +
                  ", File: " + fullpath +
                  ", Old File: " + oldpath);
@@ -763,7 +765,7 @@ void PostData::cache_event(const struct event *event)
 {
     LOG_DEBUG("Caching event for API access.");
     if(!cache_data) {
-        LOG_INFO("API server is disabled, not caching event.");
+        LOG_DEBUG("API server is disabled, not caching event.");
         return;
     }
     try {
@@ -774,7 +776,7 @@ void PostData::cache_event(const struct event *event)
                                        ? nr_map[event->flag] : "unknown";
         j["pid"] = event->pid;
         j["ppid"] = event->ppid;
-        j["cmd"] = sanitize_utf8(std::string(event->cmd));
+        j["cmd"] = sanitize_utf8(std::string(event->cmd, strnlen(event->cmd, sizeof(event->cmd))));
         j["flag"] = event->flag;
         j["syscall"] = std::string(syscall_name);
         j["file"] = sanitize_utf8(fullpath);
@@ -837,7 +839,7 @@ void PostData::generate_proc_trace(unsigned int &pid, json &json_data,
         if (proc_id == 0) {
             break;
         }
-        LOG_INFO("Generating proc trace for PID: " + std::to_string(proc_id));
+        LOG_DEBUG("Generating proc trace for PID: " + std::to_string(proc_id));
         // A map miss leaves the previous iteration's args in pinfo; clear it
         // so a /proc fallback never mixes two processes.
         memset(pinfo, 0, sizeof(struct pinfo_t));
@@ -868,7 +870,7 @@ void PostData::generate_proc_trace(unsigned int &pid, json &json_data,
     // Only comm is populated by the BPF exec hooks (see pinfo_t). The old
     // concatenation appended four empty argv slots, leaving a command with
     // trailing spaces in every ptrace entry.
-    std::string pinfo_cmd = std::string(pinfo->comm);
+    std::string pinfo_cmd(pinfo->comm, strnlen(pinfo->comm, sizeof(pinfo->comm)));
     // sanitize invalid UTF-8 bytes 
     pinfo_cmd = sanitize_utf8(pinfo_cmd);
     add_ptrace(json_data, std::move(pinfo_cmd), proc_id);
@@ -889,7 +891,6 @@ std::string PostData::convert_to_string(struct event &e)
     json json_data;
     std::string username = get_username_by_uid(e.uid);
     std::string groupname = get_groupname_by_gid(e.gid);
-    int flag = e.flag;
     json_data["ptrace"] = json::array();
     generate_proc_trace(e.pid, json_data, e.start_time);
 
@@ -916,11 +917,7 @@ std::string PostData::convert_to_string(struct event &e)
     // json::dump() - otherwise a single invalid sequence throws type_error.316
     // out of the ring-buffer callback and terminates the daemon. sanitize_utf8()
     // is idempotent on already-valid text, so re-sanitizing is harmless.
-    if (e.flag == SYS_write || e.flag == SYS_unlinkat ||
-        e.flag == SYS_copy_file_range || e.flag == SYS_truncate ||
-        e.flag == SYS_chmod || e.flag == SYS_chown) {
-        json_data["file"] = sanitize_utf8(get_full_path(&e));
-    } else if (e.flag == SYS_rename || e.flag == SYS_renameat || e.flag == SYS_renameat2) {
+    if (e.flag == SYS_rename || e.flag == SYS_renameat || e.flag == SYS_renameat2) {
         std::string oldpath;
         json_data["file"] = sanitize_utf8(get_reported_path(&e, &oldpath));
         json_data["old_file"] = sanitize_utf8(oldpath);
@@ -931,7 +928,7 @@ std::string PostData::convert_to_string(struct event &e)
     json_data["group"] = sanitize_utf8(groupname);
     json_data["pid"] = e.pid;
     json_data["inode"] = e.i_ino;
-    json_data["cmd"] = sanitize_utf8(std::string(e.cmd));
+    json_data["cmd"] = sanitize_utf8(std::string(e.cmd, strnlen(e.cmd, sizeof(e.cmd))));
     json_data["loginip"] = sanitize_utf8(get_loginip_by_username(username));
     // Final safety net: configuration-derived strings (host_id, domain_name,
     // cluster_id) are outside this function's control. Never let a serialization
@@ -943,7 +940,7 @@ std::string PostData::convert_to_string(struct event &e)
         return std::string();
     }
 }
-bool PostData::compare_config_file(const vector<string> &v, const std::string &config) 
+bool PostData::compare_config_file(const std::vector<std::string> &v, const std::string &config) 
 {
     // An empty path can never be a monitored file. Check this before the
     // verbose monitor_file_path shortcut below: with no -f target that
@@ -954,7 +951,7 @@ bool PostData::compare_config_file(const vector<string> &v, const std::string &c
     }
 
     if (verbose) {
-        LOG_INFO("Comparing config file: " + config + " with " + monitor_file_path);
+        LOG_DEBUG("Comparing config file: " + config + " with " + monitor_file_path);
         if (monitor_file_path == config) {
             return true;
         } 
@@ -1011,7 +1008,7 @@ bool PostData::is_valid_event(struct event &e)
     if (e.pid == 0) {
         return false; 
     }
-    std::string cmd = e.cmd;
+    std::string cmd(e.cmd, strnlen(e.cmd, sizeof(e.cmd)));
     {
         std::lock_guard<std::mutex> lk(config_mutex);
         if (match_process_name(skip_processes, cmd)) {
@@ -1231,14 +1228,14 @@ std::string PostData::get_groupname_by_gid(unsigned int &gid)
 std::string PostData::get_full_path(const struct event *event)
 {
     std::string fullpath = event_primary_path(event);
-    LOG_INFO("Constructed full path: " + fullpath);
+    LOG_DEBUG("Constructed full path: " + fullpath);
     return fullpath;
 }
 
 std::string PostData::get_old_full_path(const struct event *event)
 {
     std::string fullpath = event_old_path(event);
-    LOG_INFO("Constructed old full path: " + fullpath);
+    LOG_DEBUG("Constructed old full path: " + fullpath);
     return fullpath;
 }
 
@@ -1447,7 +1444,7 @@ void PostData::start_http_server()
         //body {"conf": "value", "action": "add|remove"}
         handle_update_config_request(req.body, res);
     });
-    svr.Get("/filetrace", [this](const httplib::Request& req, httplib::Response& res) {
+    svr.Get("/filetrace", [this](const httplib::Request&, httplib::Response& res) {
         json j;
         j["status"] = "ok";
         std::lock_guard<std::mutex> lk(config_mutex);
@@ -1515,7 +1512,7 @@ void PostData::start_http_server()
 }
 int PostData::get_dir_level(const std::string &path) 
 {
-    LOG_INFO("Getting dir level number for path: " + path);
+    LOG_DEBUG("Getting dir level number for path: " + path);
     if (path.empty() || path[0] != '/') {
         return -1; 
     }

@@ -1,8 +1,6 @@
 #ifndef FILETRACE_H
 #define FILETRACE_H
 
-#include <linux/version.h>
-
 #ifndef NULL
 #define NULL ((void *)0)
 #endif
@@ -14,10 +12,6 @@
 #define EVENT_MAX_COMP_LEN 255
 
 #define MAX_CMD_LEN 32
-#define MAX_TASK_COMM_LEN 32
-#define ARGSIZE 16
-#define MAX_ARGS 4
-#define MAX_ARGS_COUNT 20
 
 #ifndef S_IFMT
 #define S_IFMT  00170000
@@ -35,12 +29,11 @@
 #define S_IFLNK 0120000
 #endif
 
-#ifndef S_ISREG
-#define S_ISREG(m)  (((m) & 00170000) == 0100000)
-#endif
 #define PF_KTHREAD 0x00200000
 
-#define AT_FDCWD -100
+#ifndef AT_FDCWD
+#define AT_FDCWD (-100)
+#endif
 
 enum event_path_status {
     EVENT_PATH_UNSET = 0,

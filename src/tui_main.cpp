@@ -17,9 +17,6 @@
 #include <iostream>
 #include <thread>
 #include <nlohmann/json.hpp>
-#include <getopt.h>
-#include <signal.h>
-#include <unistd.h>
 
 #include "stats.hpp"
 #include "tui.hpp"

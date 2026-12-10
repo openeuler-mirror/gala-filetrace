@@ -5,6 +5,7 @@
 #include <arpa/inet.h>
 #include <cassert>
 #include <chrono>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
@@ -30,6 +31,30 @@
 #include "test_filetrace.cpp"
 
 using json = nlohmann::json;
+
+static const std::string &postdata_tmp_root()
+{
+    struct TempRoot {
+        std::string dir;
+        TempRoot() {
+            char tmpl[] = "/tmp/gala_test_postdata_XXXXXX";
+            char *p = mkdtemp(tmpl);
+            assert(p != nullptr);
+            dir = p;
+        }
+        ~TempRoot() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+    static TempRoot root;
+    return root.dir;
+}
+
+static std::string postdata_tmp_path(const std::string &rel)
+{
+    return postdata_tmp_root() + "/" + rel;
+}
 
 int main()
 {
@@ -560,7 +585,7 @@ int main()
     // observed by the BPF program and would otherwise feed events back into
     // this path indefinitely.
     {
-        const std::string log_path = "/tmp/gala_test_filtered_event.log";
+        const std::string log_path = postdata_tmp_path("gala_test_filtered_event.log");
         unlink(log_path.c_str());
         Logger::init(log_path, "info", 0);
 
@@ -677,7 +702,7 @@ int main()
     // update_config must persist the whole config object, not the request body
     {
         PostData p2;
-        const std::string cfg_path = "/tmp/gala_test_update_config.json";
+        const std::string cfg_path = postdata_tmp_path("gala_test_update_config.json");
         {
             std::ofstream out(cfg_path);
             out << "{\n"
@@ -1092,21 +1117,22 @@ int main()
 
     // load_config: full validation matrix
     {
-        Logger::init("/tmp/gala_test_loadcfg.log", "info", 0);
+        Logger::init(postdata_tmp_path("gala_test_loadcfg.log"), "info", 0);
 
-        const std::string good_cfg = "/tmp/gala_test_loadcfg_good.json";
+        const std::string good_cfg = postdata_tmp_path("gala_test_loadcfg_good.json");
+        const std::string good_log = postdata_tmp_path("gala_test_loadcfg.out.log");
         {
             std::ofstream out(good_cfg);
-            out << R"({
-  "host_id": "h1",
-  "domain_name": "d1",
-  "ragdoll_api": "http://127.0.0.1:1/api",
-  "config_list": ["/etc/hosts"],
-  "skip_processes_list": ["bash"],
-  "log_level": "debug",
-  "log_file": "/tmp/gala_test_loadcfg.out.log",
-  "server": "127.0.0.1"
-})";
+            out << "{\n"
+                << "  \"host_id\": \"h1\",\n"
+                << "  \"domain_name\": \"d1\",\n"
+                << "  \"ragdoll_api\": \"http://127.0.0.1:1/api\",\n"
+                << "  \"config_list\": [\"/etc/hosts\"],\n"
+                << "  \"skip_processes_list\": [\"bash\"],\n"
+                << "  \"log_level\": \"debug\",\n"
+                << "  \"log_file\": \"" << good_log << "\",\n"
+                << "  \"server\": \"127.0.0.1\"\n"
+                << "}";
         }
         PostData pc;
         assert(pc.load_config(good_cfg) == 0);
@@ -1127,7 +1153,7 @@ int main()
         // its request) can never match it: remove would report success while the
         // entry stays in memory and on disk. Normalizing on load also keeps
         // duplicate detection consistent between "/etc/hosts" and "/etc/hosts/".
-        const std::string slash_cfg = "/tmp/gala_test_loadcfg_slash.json";
+        const std::string slash_cfg = postdata_tmp_path("gala_test_loadcfg_slash.json");
         {
             std::ofstream out(slash_cfg);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
@@ -1140,9 +1166,9 @@ int main()
         assert(pc_slash.conf_list[0] == "/etc/hosts");
 
         PostData pc2;
-        assert(pc2.load_config("/tmp/gala_test_loadcfg_missing.json") == -1);
+        assert(pc2.load_config(postdata_tmp_path("gala_test_loadcfg_missing.json")) == -1);
 
-        const std::string bad_json = "/tmp/gala_test_loadcfg_badjson.json";
+        const std::string bad_json = postdata_tmp_path("gala_test_loadcfg_badjson.json");
         {
             std::ofstream out(bad_json);
             out << "not a json";
@@ -1150,7 +1176,7 @@ int main()
         PostData pc3;
         assert(pc3.load_config(bad_json) == -1);
 
-        const std::string empty_list = "/tmp/gala_test_loadcfg_emptylist.json";
+        const std::string empty_list = postdata_tmp_path("gala_test_loadcfg_emptylist.json");
         {
             std::ofstream out(empty_list);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u","config_list":[]})";
@@ -1158,7 +1184,7 @@ int main()
         PostData pc4;
         assert(pc4.load_config(empty_list) == -1);
 
-        const std::string rel_path = "/tmp/gala_test_loadcfg_relpath.json";
+        const std::string rel_path = postdata_tmp_path("gala_test_loadcfg_relpath.json");
         {
             std::ofstream out(rel_path);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u","config_list":["etc/hosts"],"skip_processes_list":[]})";
@@ -1166,7 +1192,7 @@ int main()
         PostData pc5;
         assert(pc5.load_config(rel_path) == -1);
 
-        const std::string deep_path = "/tmp/gala_test_loadcfg_deeppath.json";
+        const std::string deep_path = postdata_tmp_path("gala_test_loadcfg_deeppath.json");
         {
             std::ofstream out(deep_path);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u","config_list":["/a/b/c/d/e/file"],"skip_processes_list":[]})";
@@ -1174,7 +1200,7 @@ int main()
         PostData pc6;
         assert(pc6.load_config(deep_path) == -1);
 
-        const std::string empty_host = "/tmp/gala_test_loadcfg_emptyhost.json";
+        const std::string empty_host = postdata_tmp_path("gala_test_loadcfg_emptyhost.json");
         {
             std::ofstream out(empty_host);
             out << R"({"host_id":"","domain_name":"d","ragdoll_api":"u","config_list":["/etc/hosts"],"skip_processes_list":[]})";
@@ -1182,7 +1208,7 @@ int main()
         PostData pc7;
         assert(pc7.load_config(empty_host) == -1);
 
-        const std::string bad_server = "/tmp/gala_test_loadcfg_badserver.json";
+        const std::string bad_server = postdata_tmp_path("gala_test_loadcfg_badserver.json");
         {
             std::ofstream out(bad_server);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u","config_list":["/etc/hosts"],"skip_processes_list":[],"server":"300.1.1.1"})";
@@ -1190,7 +1216,7 @@ int main()
         PostData pc8;
         assert(pc8.load_config(bad_server) == -1);
 
-        const std::string no_api = "/tmp/gala_test_loadcfg_noapi.json";
+        const std::string no_api = postdata_tmp_path("gala_test_loadcfg_noapi.json");
         {
             std::ofstream out(no_api);
             out << R"({"host_id":"h","domain_name":"d","config_list":["/etc/hosts"],"skip_processes_list":[]})";
@@ -1200,7 +1226,7 @@ int main()
 
         // A port outside the TCP range cannot be bound; load_config must
         // reject it rather than accept a config whose API never comes up.
-        const std::string bad_port_high = "/tmp/gala_test_loadcfg_porthigh.json";
+        const std::string bad_port_high = postdata_tmp_path("gala_test_loadcfg_porthigh.json");
         {
             std::ofstream out(bad_port_high);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
@@ -1209,7 +1235,7 @@ int main()
         PostData pcp1;
         assert(pcp1.load_config(bad_port_high) == -1);
 
-        const std::string bad_port_zero = "/tmp/gala_test_loadcfg_portzero.json";
+        const std::string bad_port_zero = postdata_tmp_path("gala_test_loadcfg_portzero.json");
         {
             std::ofstream out(bad_port_zero);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
@@ -1221,7 +1247,7 @@ int main()
         // A negative log_size wrapped to a huge size_t and silently disabled
         // log rotation, allowing unbounded disk usage. Reject it; 0 still
         // means "rotation disabled" and must remain accepted.
-        const std::string bad_log_size = "/tmp/gala_test_loadcfg_logsize.json";
+        const std::string bad_log_size = postdata_tmp_path("gala_test_loadcfg_logsize.json");
         {
             std::ofstream out(bad_log_size);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
@@ -1230,7 +1256,7 @@ int main()
         PostData pcp3;
         assert(pcp3.load_config(bad_log_size) == -1);
 
-        const std::string zero_log_size = "/tmp/gala_test_loadcfg_logsize0.json";
+        const std::string zero_log_size = postdata_tmp_path("gala_test_loadcfg_logsize0.json");
         {
             std::ofstream out(zero_log_size);
             out << R"({"host_id":"h","domain_name":"d","ragdoll_api":"u",)"
@@ -1275,7 +1301,7 @@ int main()
         }
 
         // 2. Non-existent configFile
-        const std::string missing_cfg = "/tmp/gala_test_ctor_missing.json";
+        const std::string missing_cfg = postdata_tmp_path("gala_test_ctor_missing.json");
         unlink(missing_cfg.c_str());
         {
             bool threw = false;
@@ -1291,7 +1317,7 @@ int main()
         }
 
         // 3a. load_config failure due to malformed JSON
-        const std::string bad_json_cfg = "/tmp/gala_test_ctor_badjson.json";
+        const std::string bad_json_cfg = postdata_tmp_path("gala_test_ctor_badjson.json");
         {
             std::ofstream out(bad_json_cfg);
             out << "not a valid json {";
@@ -1310,7 +1336,7 @@ int main()
         }
 
         // 3b. load_config failure due to invalid config content (empty config_list)
-        const std::string invalid_cfg = "/tmp/gala_test_ctor_invalidcfg.json";
+        const std::string invalid_cfg = postdata_tmp_path("gala_test_ctor_invalidcfg.json");
         {
             std::ofstream out(invalid_cfg);
             out << R"({"host_id":"h1","domain_name":"d1","ragdoll_api":"http://127.0.0.1:1/api","config_list":[]})";
@@ -1329,21 +1355,21 @@ int main()
         }
 
         // 4. Valid configFile but skel == nullptr
-        const std::string valid_cfg = "/tmp/gala_test_ctor_valid.json";
-        const std::string ctor_log = "/tmp/gala_test_ctor.log";
+        const std::string valid_cfg = postdata_tmp_path("gala_test_ctor_valid.json");
+        const std::string ctor_log = postdata_tmp_path("gala_test_ctor.log");
         unlink(ctor_log.c_str());
         {
             std::ofstream out(valid_cfg);
-            out << R"({
-  "host_id": "h1",
-  "domain_name": "d1",
-  "ragdoll_api": "http://127.0.0.1:1/api",
-  "config_list": ["/etc/hosts"],
-  "skip_processes_list": ["bash"],
-  "log_level": "info",
-  "log_file": "/tmp/gala_test_ctor.log",
-  "server": "127.0.0.1"
-})";
+            out << "{\n"
+                << "  \"host_id\": \"h1\",\n"
+                << "  \"domain_name\": \"d1\",\n"
+                << "  \"ragdoll_api\": \"http://127.0.0.1:1/api\",\n"
+                << "  \"config_list\": [\"/etc/hosts\"],\n"
+                << "  \"skip_processes_list\": [\"bash\"],\n"
+                << "  \"log_level\": \"info\",\n"
+                << "  \"log_file\": \"" << ctor_log << "\",\n"
+                << "  \"server\": \"127.0.0.1\"\n"
+                << "}";
         }
         {
             bool threw = false;
@@ -2219,7 +2245,7 @@ int main()
             };
 
             // Missing file & empty path
-            assert(r.reload_config("/tmp/gala_nonexistent_reload_cfg.json") == -1);
+            assert(r.reload_config(postdata_tmp_path("gala_nonexistent_reload_cfg.json")) == -1);
             assert_unchanged();
             assert(r.reload_config("") == -1);
             assert_unchanged();

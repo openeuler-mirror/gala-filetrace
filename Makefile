@@ -17,15 +17,18 @@ TARGETS := $(patsubst $(SRC_DIR)/%.c,$(OUTPUT_DIR)/%.o,$(wildcard $(SRC_DIR)/*.c
 CXX_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(OUTPUT_DIR)/%.o,$(wildcard $(SRC_DIR)/*.cpp))
 DEPFILES := $(TARGETS:.o=.d) $(CXX_OBJS:.o=.d)
 
-CFLAGS = -Wno-error 
-CFLAGS += -Wno-unknown-attributes
-CFLAGS += -Wno-deprecated-declarations
-CFLAGS += -g0 -fno-asynchronous-unwind-tables
-CFLAGS += -ferror-limit=5
-CFLAGSPLUS += -std=c++17
+BPF_CFLAGS = -Wno-unknown-attributes
+BPF_CFLAGS += -Wno-deprecated-declarations
+BPF_CFLAGS += -g0 -fno-asynchronous-unwind-tables
+BPF_CFLAGS += -ferror-limit=5
+
+PROJ_CXXFLAGS := -std=c++17 -Wall -Wextra -Wunused -Werror
+PROJ_CXXFLAGS += -Wno-deprecated-declarations
+PROJ_CXXFLAGS += -g0 -fno-asynchronous-unwind-tables
+PROJ_CXXFLAGS += -ferror-limit=5
 ifeq ($(DEBUG),1)
-    CXXFLAGS += -DGALA_DEBUG
-    CFLAGS += -DGALA_DEBUG
+    PROJ_CXXFLAGS += -DGALA_DEBUG
+    BPF_CFLAGS += -DGALA_DEBUG
 endif
 
 
@@ -47,15 +50,42 @@ CINCLUDE += -I/usr/local/include/
 
 CLANG ?= clang
 CLANGXX ?= clang++
+CLANG_TIDY ?= clang-tidy
 LLC ?= llc
+
+UNAME_S := $(shell uname -s)
+ASAN_DIR := $(OUTPUT_DIR)/asan
+DEADCODE_DIR := $(OUTPUT_DIR)/deadcode
+ASAN_FLAGS := -fsanitize=address,undefined -fno-omit-frame-pointer -g
+ASAN_ENV := UBSAN_OPTIONS=print_stacktrace=1:halt_on_error=1
+DEADCODE_CXXFLAGS := -ffunction-sections -fdata-sections
+LINT_SRCS := $(sort $(wildcard $(SRC_DIR)/*.cpp))
 
 BPF_OBJ := $(OUTPUT_DIR)/filetrace.bpf.o
 
 
 all: filetrace filetrace-tui
 
-.PHONY: all clean install deps
+.PHONY: all help clean install deps test test-unit test-e2e test-asan-unit test-asan lint check-deadcode check-slow
 .DELETE_ON_ERROR:
+
+help:
+	@echo "Build targets:"
+	@echo "  all              Build filetrace and filetrace-tui (Linux, requires BTF/bpftool)"
+	@echo "  clean            Remove build outputs, generated BPF headers, and test binaries"
+	@echo "  install          Install binaries, config, and systemd unit (supports DESTDIR=...)"
+	@echo "  deps             Install required build tools and packages via yum"
+	@echo "  rpm              Build RPM package via config/gala-filetrace.spec"
+	@echo ""
+	@echo "Test & check targets:"
+	@echo "  test-unit        Fast user-space unit tests: logger, stats (no BTF/eBPF, macOS/Linux)"
+	@echo "  test-asan-unit   ASan/UBSan user-space unit tests: logger, stats (no BTF/eBPF, output/asan/)"
+	@echo "  test             Full unit test suite: 6 binaries incl. test_filetrace (compiles BPF, no kernel load)"
+	@echo "  test-asan        Full ASan/UBSan unit test suite in output/asan/ (compiles BPF, no kernel load)"
+	@echo "  test-e2e         Real eBPF E2E smoke test via tests/smoke_e2e.sh (Linux, requires root)"
+	@echo "  lint             Run clang-tidy on src/*.cpp and src/include/ (requires clang-tidy + BPF skel)"
+	@echo "  check-deadcode   Detect unused project symbols via GNU ld --gc-sections (Linux, output/deadcode/)"
+	@echo "  check-slow       Run test, test-asan, lint, check-deadcode, and test-e2e (if root; REQUIRE_E2E=1 to enforce)"
 
 clean:
 	@echo "Cleaning up ..."
@@ -68,7 +98,7 @@ vmlinux.h:
 
 $(TARGETS): $(OUTPUT_DIR)/%.o: $(SRC_DIR)/%.c vmlinux.h | $(OUTPUT_DIR)
 	@echo "Compiling $< to $@ ..."
-	@$(CLANG) -target bpf -D__TARGET_ARCH_$(TARGET_ARCH) $(CFLAGS) $(CINCLUDE) -MMD -MP -g -O2 -c $< -o $@
+	@$(CLANG) -target bpf -D__TARGET_ARCH_$(TARGET_ARCH) $(BPF_CFLAGS) $(CINCLUDE) -MMD -MP -g -O2 -c $< -o $@
 
 # create skeleton include file
 filetrace.skel.h: $(BPF_OBJ)
@@ -80,21 +110,21 @@ $(OUTPUT_DIR)/filetrace.o $(OUTPUT_DIR)/post.o: filetrace.skel.h
 
 $(CXX_OBJS): $(OUTPUT_DIR)/%.o: $(SRC_DIR)/%.cpp | $(OUTPUT_DIR)
 	@echo "Compiling $< to $@ ..."
-	@$(CLANGXX) -c $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -MMD -MP -o $@ $<
+	@$(CLANGXX) -c $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -MMD -MP -o $@ $<
 
 # the standalone tui_main.o has its own main() and must not be linked
 # into the daemon; tui.o stays because -t mode embeds the TUI
 filetrace: $(filter-out $(OUTPUT_DIR)/tui_main.o,$(CXX_OBJS))
 	@echo "Linking filetrace.o exporter.o post.o tui.o to filetrace ..."
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o $@ $^ $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o $@ $^ $(LDFLAGS) $(TUILDFLAGS)
 
 TUILDFLAGS = -lncurses -ltinfo -lpthread
 
 filetrace-tui: $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o
 	@echo "Linking tui_main.o tui.o stats.o to filetrace-tui ..."
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o $@ $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o $@ $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
 
-$(OUTPUT_DIR):
+$(OUTPUT_DIR) $(ASAN_DIR) $(DEADCODE_DIR):
 	@mkdir -p $@
 
 -include $(DEPFILES)
@@ -168,28 +198,165 @@ rpm:
 	@echo "RPM package(s) created in $(RPMBUILD_DIR)/RPMS/ :"
 	@ls -lh $(RPMBUILD_DIR)/RPMS/
 
-.PHONY: test
+test-unit: $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/stats.o
+	@echo "Building and running Logger unit tests"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_logger tests/test_logger.cpp $(OUTPUT_DIR)/logger.o -pthread
+	@./tests/test_logger
+
+	@echo "Building and running TraceStats unit tests"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_stats tests/test_stats.cpp $(OUTPUT_DIR)/stats.o -pthread
+	@./tests/test_stats
+
+test-e2e: filetrace
+	@bash tests/smoke_e2e.sh
+
 test: all
 	@echo "Building and running PostData unit tests"
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o tests/test_postdata tests/test_postdata.cpp $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_postdata tests/test_postdata.cpp $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_postdata
 
 	@echo "Building and running Logger unit tests"
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o tests/test_logger tests/test_logger.cpp $(OUTPUT_DIR)/logger.o $(LDFLAGS) -pthread
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_logger tests/test_logger.cpp $(OUTPUT_DIR)/logger.o $(LDFLAGS) -pthread
 	@./tests/test_logger
 
 	@echo "Building and running PrometheusExporter unit tests"
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o tests/test_exporter tests/test_exporter.cpp $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(LDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_exporter tests/test_exporter.cpp $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(LDFLAGS)
 	@./tests/test_exporter
 
 	@echo "Building and running TraceStats unit tests"
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o tests/test_stats tests/test_stats.cpp $(OUTPUT_DIR)/stats.o $(LDFLAGS) -pthread
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_stats tests/test_stats.cpp $(OUTPUT_DIR)/stats.o $(LDFLAGS) -pthread
 	@./tests/test_stats
 
 	@echo "Building and running TuiApp unit tests"
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o tests/test_tui tests/test_tui.cpp $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_tui tests/test_tui.cpp $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_tui
 
 	@echo "Building and running filetrace-tui entry unit tests"
-	@$(CLANGXX) $(CFLAGS) $(CFLAGSPLUS) $(CINCLUDE) -o tests/test_tui_main tests/test_tui_main.cpp $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_tui_main tests/test_tui_main.cpp $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_tui_main
+
+ASAN_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(ASAN_DIR)/%.o,$(wildcard $(SRC_DIR)/*.cpp))
+
+$(ASAN_DIR)/filetrace.o $(ASAN_DIR)/post.o: filetrace.skel.h
+
+$(ASAN_DIR)/%.o: $(SRC_DIR)/%.cpp | $(ASAN_DIR)
+	@echo "Compiling (ASan/UBSan) $< to $@ ..."
+	@$(CLANGXX) -c $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -MMD -MP -o $@ $<
+
+-include $(ASAN_OBJS:.o=.d)
+
+test-asan-unit: $(ASAN_DIR)/logger.o $(ASAN_DIR)/stats.o
+	@echo "Building and running Logger unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_logger tests/test_logger.cpp $(ASAN_DIR)/logger.o -pthread
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_logger
+
+	@echo "Building and running TraceStats unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_stats tests/test_stats.cpp $(ASAN_DIR)/stats.o -pthread
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_stats
+
+test-asan: filetrace.skel.h test-asan-unit $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/tui_main.o
+	@echo "Building and running PostData unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_postdata tests/test_postdata.cpp $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_postdata
+
+	@echo "Building and running PrometheusExporter unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_exporter tests/test_exporter.cpp $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(LDFLAGS)
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_exporter
+
+	@echo "Building and running TuiApp unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_tui tests/test_tui.cpp $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_tui
+
+	@echo "Building and running filetrace-tui entry unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_tui_main tests/test_tui_main.cpp $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(ASAN_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_tui_main
+
+lint: filetrace.skel.h
+	@if ! command -v $(CLANG_TIDY) >/dev/null 2>&1; then \
+		echo "ERROR: $(CLANG_TIDY) not found in PATH" >&2; \
+		exit 1; \
+	fi
+	@echo "Running $(CLANG_TIDY) on project sources ..."
+	@$(CLANG_TIDY) $(CLANG_TIDY_FLAGS) $(LINT_SRCS) -- $(filter-out -ferror-limit=%,$(PROJ_CXXFLAGS)) $(CXXFLAGS) $(CINCLUDE)
+
+DEADCODE_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(DEADCODE_DIR)/%.o,$(wildcard $(SRC_DIR)/*.cpp))
+
+$(DEADCODE_DIR)/filetrace.o $(DEADCODE_DIR)/post.o: filetrace.skel.h
+
+$(DEADCODE_DIR)/%.o: $(SRC_DIR)/%.cpp | $(DEADCODE_DIR)
+	@echo "Compiling (deadcode) $< to $@ ..."
+	@$(CLANGXX) -c $(PROJ_CXXFLAGS) $(DEADCODE_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -MMD -MP -o $@ $<
+
+-include $(DEADCODE_OBJS:.o=.d)
+
+ifeq ($(UNAME_S),Linux)
+check-deadcode: $(DEADCODE_OBJS)
+	@echo "Checking dead code via --gc-sections ..."
+	@LC_ALL=C $(CLANGXX) -fuse-ld=bfd $(PROJ_CXXFLAGS) $(DEADCODE_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) \
+		-Wl,--gc-sections,--print-gc-sections \
+		-o $(DEADCODE_DIR)/filetrace $(filter-out $(DEADCODE_DIR)/tui_main.o,$(DEADCODE_OBJS)) \
+		$(LDFLAGS) $(TUILDFLAGS) 2>$(DEADCODE_DIR)/filetrace.gc.log || { cat $(DEADCODE_DIR)/filetrace.gc.log >&2; exit 1; }
+	@LC_ALL=C $(CLANGXX) -fuse-ld=bfd $(PROJ_CXXFLAGS) $(DEADCODE_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) \
+		-Wl,--gc-sections,--print-gc-sections \
+		-o $(DEADCODE_DIR)/filetrace-tui $(DEADCODE_DIR)/tui_main.o $(DEADCODE_DIR)/tui.o $(DEADCODE_DIR)/stats.o $(DEADCODE_DIR)/logger.o \
+		$(LDFLAGS) $(TUILDFLAGS) 2>$(DEADCODE_DIR)/filetrace-tui.gc.log || { cat $(DEADCODE_DIR)/filetrace-tui.gc.log >&2; exit 1; }
+	@awk -v dir="$(DEADCODE_DIR)/" ' \
+		function is_project_dead_sec(sec) { \
+			if (sec !~ /^\.(text|data|bss)\./) return 0; \
+			if (index(sec, "[") > 0) return 0; \
+			if (sec ~ /^\.data\.(rel\.ro|DW\.ref)\./) return 0; \
+			sym = sec; sub(/^\.(text|data|bss)\./, "", sym); \
+			if (sym ~ /^(_ZNSt|_ZNKSt|_ZSt|_ZN9__gnu_cxx|_ZNK9__gnu_cxx|_ZN8nlohmann|_ZNK8nlohmann|_ZN7httplib|_ZNK7httplib|_ZN10prometheus|_ZNK10prometheus|_ZTI|_ZTS|_ZTV|_ZGV|__clang_call_terminate|_GLOBAL__sub_I_|_ZL[0-9]+__gthread_)/) return 0; \
+			if (sym ~ /^(_ZN6Logger(4info|4warn|5debug|5error)ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPKci|_ZN6Logger9get_levelEv|_ZN18PrometheusExporter11inc_counterERN10prometheus7CounterEd|_ZN18PrometheusExporter9add_gaugeERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE|_ZN18PrometheusExporter13add_histogramERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt6vectorIdSaIdEERKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE|_ZN8PostDataC2Ev|_ZN8PostData22is_http_server_runningEv|_ZN8PostData13WriteCallbackEPvmmS0_)$$/) return 0; \
+			return 1; \
+		} \
+		function is_shared_obj(obj) { \
+			return (obj == dir "tui.o" || obj == dir "stats.o" || obj == dir "logger.o"); \
+		} \
+		{ \
+			if (tolower($$0) !~ /removing unused section/) next; \
+			n = split($$0, a, "\x27"); \
+			if (n < 4) next; \
+			if (FILENAME == dir "filetrace.gc.log") parsed_ft++; \
+			else parsed_tui++; \
+			sec = a[2]; obj = a[4]; \
+			if (index(obj, dir) != 1) next; \
+			if (!is_project_dead_sec(sec)) next; \
+			key = obj ":" sec; \
+			if (FILENAME == dir "filetrace.gc.log") ft[key] = 1; \
+			else tui[key] = 1; \
+			seen[key] = obj; \
+		} \
+		END { \
+			if (parsed_ft == 0 || parsed_tui == 0) { \
+				print "ERROR: failed to parse GNU ld --print-gc-sections output (filetrace=" parsed_ft+0 ", filetrace-tui=" parsed_tui+0 ")" > "/dev/stderr"; \
+				exit 1; \
+			} \
+			found = 0; \
+			for (k in seen) { \
+				obj = seen[k]; \
+				if (is_shared_obj(obj)) { \
+					if (ft[k] && tui[k]) { print "DEADCODE: " k; found = 1; } \
+				} else { \
+					print "DEADCODE: " k; found = 1; \
+				} \
+			} \
+			if (found) exit 1; \
+			print "PASS: no unused project functions/data found by --gc-sections"; \
+		} \
+	' $(DEADCODE_DIR)/filetrace.gc.log $(DEADCODE_DIR)/filetrace-tui.gc.log
+else
+check-deadcode:
+	@echo "ERROR: check-deadcode requires Linux (GNU ld --gc-sections); current OS is $(UNAME_S)" >&2
+	@exit 1
+endif
+
+check-slow: test test-asan lint check-deadcode
+	@if [ "$$(id -u)" -eq 0 ]; then \
+		$(MAKE) test-e2e; \
+	elif [ "$(REQUIRE_E2E)" = "1" ]; then \
+		echo "ERROR: test-e2e requires root privileges (REQUIRE_E2E=1)" >&2; \
+		exit 1; \
+	else \
+		echo "NOTE: skipping test-e2e (requires root privileges; run as root or set REQUIRE_E2E=1 to enforce)"; \
+	fi
