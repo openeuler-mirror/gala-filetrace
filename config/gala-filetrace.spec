@@ -10,7 +10,7 @@ BuildRequires:  clang
 BuildRequires:  llvm
 BuildRequires:  bpftool
 BuildRequires:  libcurl-devel
-#BuildRequires:  libelf-devel
+BuildRequires:  elfutils-libelf-devel
 BuildRequires:  libbpf-devel
 BuildRequires:  zlib-devel
 BuildRequires:  nlohmann-json-devel

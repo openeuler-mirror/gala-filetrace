@@ -12,7 +12,6 @@
 #include <utmpx.h> 
 #include <nlohmann/json.hpp>
 #include <httplib.h>
-#include <linux/version.h>
 #include <mutex>
 #include <queue>
 #include <condition_variable>
@@ -28,7 +27,6 @@ extern "C" {
 #include "filetrace.h"
 #include "exporter.hpp"
 
-using namespace std;
 using json = nlohmann::json;
 
 static constexpr unsigned int PID_MAX_LIMIT = 4194304;
@@ -48,22 +46,22 @@ class PostData {
         std::string cluster_id;
         std::string server; //provide set and config methods for ragdoll service
         std::string exporter_address;
-        int cache_timeout_seconds;
+        int cache_timeout_seconds = 60;
         std::string log_level;
         std::string log_file;
         bool verbose = false;
         bool cache_data = false;
         std::string monitor_file_path;
-        int max_event_queue_size;
-        int max_dir_level;
-        PrometheusExporter *exporter_ptr;
-        int port;
-        bool publish; // default is false
+        int max_event_queue_size = 1000;
+        int max_dir_level = 4;
+        PrometheusExporter *exporter_ptr = nullptr;
+        int port = 0;
+        bool publish = false; // default is false
         json config_json_obj;
         int http_connect_init();
         // Single entry point: validate once before dispatching any event effects.
         int process_event(struct event e);
-        int exec_map_fd;
+        int exec_map_fd = -1;
         static int WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
         int load_config(const std::string& configFile);
         int reload_config();
@@ -90,7 +88,7 @@ class PostData {
         // Publishing is decoupled from the ring buffer consumer through a bounded
         // FIFO: a slow or unreachable ragdoll endpoint must not stall event
         // consumption (the ring buffer would overflow and drop events silently).
-        size_t max_publish_queue_size;
+        size_t max_publish_queue_size = 10000;
         std::queue<std::string> publish_queue;
         std::mutex publish_queue_mutex;
         std::condition_variable publish_cv;
@@ -116,7 +114,7 @@ class PostData {
         void handle_update_config_request(const std::string &body, httplib::Response &res);
         int update_config(const json &j);
         bool is_valid_ip(const std::string& ip);
-        bool compare_config_file(const vector<string> &v, const std::string &config);
+        bool compare_config_file(const std::vector<std::string> &v, const std::string &config);
         bool match_process_name(const std::vector<std::string> &skip_processes, const std::string &cmd);
         int get_dir_level(const std::string &path);
         // Single source of truth for monitor-path validation, shared by
@@ -132,8 +130,8 @@ class PostData {
     private:
         int send(struct event e);
         void print_event(const struct event *event);
-        filetrace_bpf *skel;
-        size_t log_size;
+        filetrace_bpf *skel = nullptr;
+        size_t log_size = 0;
         std::mutex http_server_mutex;
         httplib::Server *http_server = nullptr;
         bool http_server_stopped = false;

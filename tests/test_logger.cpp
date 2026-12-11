@@ -27,6 +27,30 @@
     } \
 } while (0)
 
+static const std::string &test_tmp_root()
+{
+    struct TempRoot {
+        std::string dir;
+        TempRoot() {
+            char tmpl[] = "/tmp/gala_test_logger_XXXXXX";
+            char *p = mkdtemp(tmpl);
+            CHECK(p != nullptr);
+            dir = p;
+        }
+        ~TempRoot() {
+            std::error_code ec;
+            std::filesystem::remove_all(dir, ec);
+        }
+    };
+    static TempRoot root;
+    return root.dir;
+}
+
+static std::string tmp_path(const std::string &rel)
+{
+    return test_tmp_root() + "/" + rel;
+}
+
 static std::string read_file(const std::string &path)
 {
     std::ifstream ifs(path);
@@ -170,8 +194,8 @@ static void test_basic_init_and_reinit()
     // recursively. A single mkdir() only handles one missing level and would
     // leave the log file unopenable.
     {
-        const std::string nested = "/tmp/gala_ft_nested/a/b/c/run.log";
-        std::filesystem::remove_all("/tmp/gala_ft_nested");
+        const std::string nested = tmp_path("gala_ft_nested/a/b/c/run.log");
+        std::filesystem::remove_all(tmp_path("gala_ft_nested"));
         // Run creation under a permissive umask: create_directories() would then
         // make 0777 dirs, but explicit-0755 creation must stay safe.
         mode_t old_umask = umask(0);
@@ -185,7 +209,7 @@ static void test_basic_init_and_reinit()
         // local user could plant a run.log symlink for a root daemon to follow.
         // The explicit-0755 creation keeps the "other write" bit clear.
         {
-            const std::string dir = "/tmp/gala_ft_nested/a/b/c";
+            const std::string dir = tmp_path("gala_ft_nested/a/b/c");
             struct stat st{};
             CHECK(stat(dir.c_str(), &st) == 0);
             CHECK((st.st_mode & S_IWOTH) == 0);
@@ -199,13 +223,13 @@ static void test_basic_init_and_reinit()
             CHECK(S_ISREG(st.st_mode));
             CHECK((st.st_mode & S_IWOTH) == 0);
         }
-        std::filesystem::remove_all("/tmp/gala_ft_nested");
+        std::filesystem::remove_all(tmp_path("gala_ft_nested"));
     }
 
     // A log file that already exists with a loose mode must be tightened on
     // init, not only files created fresh by this process.
     {
-        const std::string loose = "/tmp/gala_ft_loose.log";
+        const std::string loose = tmp_path("gala_ft_loose.log");
         std::filesystem::remove_all(loose);
         {
             std::ofstream ofs(loose);
@@ -227,7 +251,7 @@ static void test_basic_init_and_reinit()
     // lstat-based check killed all symlinks and silently degraded logging to
     // stderr; resolving with stat() must accept this case and still write.
     {
-        const std::string root = "/tmp/gala_ft_symlink_ok";
+        const std::string root = tmp_path("gala_ft_symlink_ok");
         const std::string target = root + "_target";
         std::filesystem::remove_all(root);
         std::filesystem::remove_all(target);
@@ -262,7 +286,7 @@ static void test_basic_init_and_reinit()
     // lstat pre-check must reject it before open. An alarm() guard turns a
     // blocking-open regression into a hard test failure instead of a hang.
     {
-        const std::string fifo = "/tmp/gala_ft_fifo.log";
+        const std::string fifo = tmp_path("gala_ft_fifo.log");
         unlink(fifo.c_str());
         CHECK(mkfifo(fifo.c_str(), 0644) == 0);
         alarm(3);
@@ -282,8 +306,8 @@ static void test_basic_init_and_reinit()
     // O_NOFOLLOW so a planted run.log -> /etc/passwd link cannot redirect a
     // root daemon's writes. Assert the link target stays untouched.
     {
-        const std::string root = "/tmp/gala_ft_filelink";
-        const std::string target = "/tmp/gala_ft_filelink_target";
+        const std::string root = tmp_path("gala_ft_filelink");
+        const std::string target = tmp_path("gala_ft_filelink_target");
         std::filesystem::remove_all(root);
         std::filesystem::remove_all(target);
         std::filesystem::create_directories(root);
@@ -304,7 +328,7 @@ static void test_basic_init_and_reinit()
     // 077 is 0600; a blind fchmod(0644) would make it world-readable. The fix
     // strips only group/other write bits, leaving 0600 intact.
     {
-        const std::string strict = "/tmp/gala_ft_strict.log";
+        const std::string strict = tmp_path("gala_ft_strict.log");
         std::filesystem::remove_all(strict);
         mode_t old_umask = umask(077);
         Logger::init(strict, "info", 0);
@@ -320,7 +344,7 @@ static void test_basic_init_and_reinit()
         std::filesystem::remove_all(strict);
     }
 
-    const std::string path = "/tmp/gala_test_logger.log";
+    const std::string path = tmp_path("gala_test_logger.log");
     unlink(path.c_str());
 
     // init with info level
@@ -349,7 +373,7 @@ static void test_basic_init_and_reinit()
 
 static void test_level_parsing_matrix()
 {
-    const std::string path = "/tmp/gala_test_logger.log";
+    const std::string path = tmp_path("gala_test_logger.log");
 
     // Level filtering matrix: a message is written only when its severity
     // rank meets or exceeds the configured threshold. Empty or invalid level
@@ -395,7 +419,7 @@ static void test_level_parsing_matrix()
 
 static void test_direct_methods_basename_and_format()
 {
-    const std::string path = "/tmp/gala_test_logger_direct.log";
+    const std::string path = tmp_path("gala_test_logger_direct.log");
     unlink(path.c_str());
 
     Logger::init(path, "debug", 0);
@@ -438,7 +462,7 @@ static void test_direct_methods_basename_and_format()
 
 static void test_init_creates_single_level_dir()
 {
-    const std::string dir = "/tmp/gala_test_logger_dir_" + std::to_string(getpid());
+    const std::string dir = tmp_path("gala_test_logger_dir");
     const std::string path = dir + "/sub.log";
     std::filesystem::remove_all(dir);
     CHECK(!std::filesystem::exists(dir));
@@ -473,7 +497,7 @@ static void test_init_no_slash_path()
 
 static void test_open_failure_fallback_to_cerr()
 {
-    const std::string prev_path = "/tmp/gala_test_logger.log";
+    const std::string prev_path = tmp_path("gala_test_logger.log");
     unlink(prev_path.c_str());
 
     Logger::init(prev_path, "info", 0);
@@ -510,7 +534,7 @@ static void test_open_failure_fallback_to_cerr()
     // Opening an existing directory as filepath also fails open() even as root.
     {
         CerrCapture cap;
-        Logger::init("/tmp", "warn", 0);
+        Logger::init(test_tmp_root(), "warn", 0);
         CHECK(cap.str().find("failed to open log file") != std::string::npos);
     }
     {
@@ -530,15 +554,15 @@ static void test_rotation_and_cleanup()
 {
     // Rotation: once the file reaches max_size it is renamed to a
     // timestamped backup and a fresh file is created.
-    const std::string rpath = "/tmp/gala_test_rotate.log";
+    const std::string rpath = tmp_path("gala_test_rotate.log");
     unlink(rpath.c_str());
-    remove_files_with_prefix("/tmp", "gala_test_rotate.log.");
+    remove_files_with_prefix(test_tmp_root(), "gala_test_rotate.log.");
 
     Logger::init(rpath, "debug", 100);
     for (int i = 0; i < 12; ++i) {
         LOG_INFO("rotation test line " + std::to_string(i) + " padding padding");
     }
-    size_t backups = count_files_with_prefix("/tmp", "gala_test_rotate.log.");
+    size_t backups = count_files_with_prefix(test_tmp_root(), "gala_test_rotate.log.");
     // Each rotation must produce its own backup. With many small writes
     // several rotations land in the same second; a second-only timestamp
     // would overwrite earlier backups and lose log history.
@@ -548,15 +572,15 @@ static void test_rotation_and_cleanup()
     CHECK(content.find("rotation test line 11") != std::string::npos);
 
     unlink(rpath.c_str());
-    remove_files_with_prefix("/tmp", "gala_test_rotate.log.");
+    remove_files_with_prefix(test_tmp_root(), "gala_test_rotate.log.");
     std::cout << "  PASS: log rotation and cleanup" << std::endl;
 }
 
 static void test_max_size_zero_disables_rotation()
 {
-    const std::string nrpath = "/tmp/gala_test_norotate.log";
+    const std::string nrpath = tmp_path("gala_test_norotate.log");
     unlink(nrpath.c_str());
-    remove_files_with_prefix("/tmp", "gala_test_norotate.log.");
+    remove_files_with_prefix(test_tmp_root(), "gala_test_norotate.log.");
 
     Logger::init(nrpath, "debug", 0);
     const std::string padding(80, 'x');
@@ -564,7 +588,7 @@ static void test_max_size_zero_disables_rotation()
         LOG_INFO("no rotate line " + std::to_string(i) + " " + padding);
     }
 
-    CHECK(count_files_with_prefix("/tmp", "gala_test_norotate.log.") == 0);
+    CHECK(count_files_with_prefix(test_tmp_root(), "gala_test_norotate.log.") == 0);
     auto lines = split_lines(read_file(nrpath));
     CHECK(lines.size() == 60);
     CHECK(lines.front().find("no rotate line 0 ") != std::string::npos);
@@ -577,9 +601,9 @@ static void test_max_size_zero_disables_rotation()
 static void test_multithreaded_concurrent_writes_and_rotation()
 {
     // Part A: concurrent writes with rotation disabled -> zero lost or torn lines
-    const std::string mt_path = "/tmp/gala_test_mt_write.log";
+    const std::string mt_path = tmp_path("gala_test_mt_write.log");
     unlink(mt_path.c_str());
-    remove_files_with_prefix("/tmp", "gala_test_mt_write.log.");
+    remove_files_with_prefix(test_tmp_root(), "gala_test_mt_write.log.");
 
     const int num_threads = 8;
     const int msgs_per_thread = 50;
@@ -612,9 +636,9 @@ static void test_multithreaded_concurrent_writes_and_rotation()
     unlink(mt_path.c_str());
 
     // Part B: concurrent writes with aggressive rotation -> no deadlock, crash, or torn lines
-    const std::string mt_rot_path = "/tmp/gala_test_mt_rotate.log";
+    const std::string mt_rot_path = tmp_path("gala_test_mt_rotate.log");
     unlink(mt_rot_path.c_str());
-    remove_files_with_prefix("/tmp", "gala_test_mt_rotate.log.");
+    remove_files_with_prefix(test_tmp_root(), "gala_test_mt_rotate.log.");
 
     const int rot_threads = 6;
     const int rot_msgs = 50;
@@ -632,7 +656,7 @@ static void test_multithreaded_concurrent_writes_and_rotation()
         w.join();
     }
 
-    CHECK(count_files_with_prefix("/tmp", "gala_test_mt_rotate.log.") >= 1);
+    CHECK(count_files_with_prefix(test_tmp_root(), "gala_test_mt_rotate.log.") >= 1);
     auto check_file_lines = [](const std::string &fpath) {
         auto flines = split_lines(read_file(fpath));
         CHECK(!flines.empty());
@@ -641,20 +665,20 @@ static void test_multithreaded_concurrent_writes_and_rotation()
         }
     };
     check_file_lines(mt_rot_path);
-    for (const auto &entry : std::filesystem::directory_iterator("/tmp")) {
+    for (const auto &entry : std::filesystem::directory_iterator(test_tmp_root())) {
         if (entry.path().filename().string().rfind("gala_test_mt_rotate.log.", 0) == 0) {
             check_file_lines(entry.path().string());
         }
     }
 
     unlink(mt_rot_path.c_str());
-    remove_files_with_prefix("/tmp", "gala_test_mt_rotate.log.");
+    remove_files_with_prefix(test_tmp_root(), "gala_test_mt_rotate.log.");
     std::cout << "  PASS: multi-threaded concurrent writes and rotation safety" << std::endl;
 }
 
 static void test_dangling_symlink_dir_component_rejected()
 {
-    const std::string base = "/tmp/gala_ft_dangling_dir_" + std::to_string(getpid());
+    const std::string base = tmp_path("gala_ft_dangling_dir");
     const std::string missing_target = base + "/missing_target";
     const std::string dangling_link = base + "/dangling_link";
     std::filesystem::remove_all(base);
@@ -714,7 +738,7 @@ static void test_relative_multilevel_dir_creation()
         }
     };
 
-    const std::string root = "/tmp/gala_ft_rel_cwd_" + std::to_string(getpid());
+    const std::string root = tmp_path("gala_ft_rel_cwd");
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
 
@@ -769,7 +793,7 @@ static void write_sentinel_file(const std::string &path, const std::string &cont
 
 static void test_rotation_backup_name_collision()
 {
-    const std::string dir = "/tmp/gala_ft_rot_collision_" + std::to_string(getpid());
+    const std::string dir = tmp_path("gala_ft_rot_collision");
     std::filesystem::remove_all(dir);
     std::filesystem::create_directories(dir);
 
@@ -901,7 +925,7 @@ static void test_parse_level_strict()
 
 static void test_set_and_get_level()
 {
-    const std::string path = "/tmp/gala_test_set_level.log";
+    const std::string path = tmp_path("gala_test_set_level.log");
     unlink(path.c_str());
 
     Logger::init(path, "info", 0);
@@ -949,7 +973,7 @@ static void test_set_and_get_level()
 
 static void test_concurrent_logging_and_set_level()
 {
-    const std::string path = "/tmp/gala_test_mt_set_level.log";
+    const std::string path = tmp_path("gala_test_mt_set_level.log");
     unlink(path.c_str());
     Logger::init(path, "info", 0);
 

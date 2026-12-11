@@ -1,0 +1,13 @@
+---
+Checks: >
+  -*,
+  bugprone-*,
+  -bugprone-easily-swappable-parameters,
+  -bugprone-narrowing-conversions,
+  -bugprone-implicit-widening-of-multiplication-result,
+  concurrency-*,
+  -concurrency-mt-unsafe,
+  misc-unused-*,
+  google-global-names-in-headers
+WarningsAsErrors: '*'
+HeaderFilterRegex: '(^|/)src/include/'

@@ -39,9 +39,13 @@ static std::atomic<TuiApp *> g_tui{nullptr}; // published before the poller star
 static std::atomic<uint64_t> g_invalid_events{0};
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
 {
+    (void)level;
     //trace libbpf messages to stderr
     #ifdef GALA_DEBUG
     vfprintf(stderr, format, args);
+    #else
+    (void)format;
+    (void)args;
     #endif
     return 0;
 }

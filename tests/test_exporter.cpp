@@ -1,6 +1,7 @@
 // Keep every assert() active even when the project is built with -DNDEBUG;
 // otherwise these regression tests would pass while checking nothing.
 #undef NDEBUG
+#include <atomic>
 #include <cassert>
 #include <cstdlib>
 #include <iostream>
@@ -57,7 +58,7 @@ static struct event make_event(unsigned int pid, unsigned int ppid,
 // ---- Test: constructor with valid address ----
 static void test_constructor_valid()
 {
-    PrometheusExporter exp("127.0.0.1:19090", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     assert(exp.registry != nullptr);
     std::cout << "  PASS: constructor with valid address" << std::endl;
 }
@@ -78,7 +79,7 @@ static void test_constructor_empty_address()
 // ---- Test: add_counter and inc_counter ----
 static void test_add_counter_and_inc()
 {
-    PrometheusExporter exp("127.0.0.1:19091", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     auto& c = exp.add_counter("test_counter", "A test counter", {{"env", "test"}});
 
     exp.inc_counter(c, 1.0);
@@ -94,7 +95,7 @@ static void test_add_counter_and_inc()
 // ---- Test: add_gauge ----
 static void test_add_gauge()
 {
-    PrometheusExporter exp("127.0.0.1:19092", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     auto& g = exp.add_gauge("test_gauge", "A test gauge", {{"host", "node1"}});
 
     g.Set(42.0);
@@ -109,7 +110,7 @@ static void test_add_gauge()
 // ---- Test: add_histogram ----
 static void test_add_histogram()
 {
-    PrometheusExporter exp("127.0.0.1:19093", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     prometheus::Histogram::BucketBoundaries buckets = {1, 5, 10, 50, 100};
     auto& h = exp.add_histogram("test_histogram", "A test histogram", buckets, {{"svc", "filetrace"}});
 
@@ -129,7 +130,7 @@ static void test_add_histogram()
 // ---- Test: get_full_path with all dirs ----
 static void test_get_full_path_all_dirs()
 {
-    PrometheusExporter exp("127.0.0.1:19094", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(1, 0, "cmd", "file.txt", "dir1", "dir2", "dir3", "dir4",
                                 SYS_write, 0, 0, 100);
     std::string path = exp.get_full_path(&e);
@@ -254,7 +255,7 @@ static bool last_access_value_for_file(PrometheusExporter& exp,
 // same PID returns with a new timestamp label.
 static void test_expired_gauge_removed()
 {
-    PrometheusExporter exp("127.0.0.1:19102", 0);
+    PrometheusExporter exp("127.0.0.1:0", 0);
     auto e = make_event(123, 1, "cmd", "file.txt", nullptr, nullptr,
                         nullptr, nullptr, SYS_rename, 0, 0, 100);
     for (int cycle = 0; cycle < 2; ++cycle) {
@@ -272,7 +273,7 @@ static void test_expired_gauge_removed()
 // ---- Test: get_full_path with partial dirs ----
 static void test_get_full_path_partial_dirs()
 {
-    PrometheusExporter exp("127.0.0.1:19095", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(1, 0, "cmd", "test.conf", "etc", "", "", "",
                                 SYS_write, 0, 0, 200);
     std::string path = exp.get_full_path(&e);
@@ -284,7 +285,7 @@ static void test_get_full_path_partial_dirs()
 // ---- Test: get_full_path with empty dirs ----
 static void test_get_full_path_no_dirs()
 {
-    PrometheusExporter exp("127.0.0.1:19096", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(1, 0, "cmd", "root.txt", "", "", "", "",
                                 SYS_write, 0, 0, 300);
     std::string path = exp.get_full_path(&e);
@@ -296,7 +297,7 @@ static void test_get_full_path_no_dirs()
 // ---- Test: get_full_path with slash-only dir ----
 static void test_get_full_path_slash_dir()
 {
-    PrometheusExporter exp("127.0.0.1:19097", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(1, 0, "cmd", "file", "/", "", "", "",
                                 SYS_write, 0, 0, 400);
     std::string path = exp.get_full_path(&e);
@@ -308,7 +309,7 @@ static void test_get_full_path_slash_dir()
 // ---- Test: set_metrics for SYS_write event ----
 static void test_set_metrics_write()
 {
-    PrometheusExporter exp("127.0.0.1:19098", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(100, 1, "bash", "output.log", "var", "log", "", "",
                                 SYS_write, 1000, 2000, 5000);
     exp.set_metrics(e);
@@ -326,7 +327,7 @@ static void test_set_metrics_write()
 // ---- Test: set_metrics for SYS_unlinkat event ----
 static void test_set_metrics_unlinkat()
 {
-    PrometheusExporter exp("127.0.0.1:19105", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(150, 10, "rm", "stale.tmp", "tmp", "app", "var", "",
                                 SYS_unlinkat, 1001, 2001, 5500);
     exp.set_metrics(e);
@@ -345,7 +346,7 @@ static void test_set_metrics_unlinkat()
 // ---- Test: set_metrics for SYS_copy_file_range event ----
 static void test_set_metrics_copy_file_range()
 {
-    PrometheusExporter exp("127.0.0.1:19106", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(160, 12, "cp", "dest.bin", "dst", "data", "mnt", "",
                                 SYS_copy_file_range, 1003, 2003, 5600);
     exp.set_metrics(e);
@@ -358,7 +359,7 @@ static void test_set_metrics_copy_file_range()
 // ---- Test: cache timeout thread starts and stops cleanly ----
 static void test_cache_timeout_thread()
 {
-    PrometheusExporter exp("127.0.0.1:19100", 1);
+    PrometheusExporter exp("127.0.0.1:0", 1);
     // Give the thread a moment to start
     std::this_thread::sleep_for(std::chrono::milliseconds(100));
     assert(exp.cache_timeout_thread_.joinable());
@@ -372,7 +373,7 @@ static void test_cache_timeout_thread()
 static void test_destructor_stops_thread()
 {
     {
-        PrometheusExporter exp("127.0.0.1:19101", 2);
+        PrometheusExporter exp("127.0.0.1:0", 2);
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
         // destructor will be called here
     }
@@ -382,7 +383,7 @@ static void test_destructor_stops_thread()
 // ---- Test: set_metrics increments file_access_counter when configured ----
 static void test_set_metrics_file_access_counter()
 {
-    PrometheusExporter exp("127.0.0.1:19103", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     auto& c = exp.add_counter("file_access_total", "File access events", {});
     exp.file_access_counter = &c;
 
@@ -402,7 +403,7 @@ static void test_set_metrics_rename()
 {
     // The caller resolves the reported side (same path as the JSON "file"
     // field) and passes it in: the metric must use it, not the destination.
-    PrometheusExporter exp("127.0.0.1:19104", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     const struct {
         int flag;
         const char* op;
@@ -439,7 +440,7 @@ static void test_set_metrics_rename()
 // event's labels, and cardinality stays bounded by live identities.
 static void test_set_metrics_distinct_labels_get_distinct_series()
 {
-    PrometheusExporter exp("127.0.0.1:19106", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
 
     struct event first = make_event(500, 1, "bash", "first.txt", "etc", nullptr,
                                     nullptr, nullptr, SYS_write, 0, 0, 9000);
@@ -473,7 +474,7 @@ static void test_set_metrics_distinct_labels_get_distinct_series()
 // observable: if the hot path regressed to re-registration, it would grow.
 static void test_set_metrics_identical_events_no_churn()
 {
-    PrometheusExporter exp("127.0.0.1:19107", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
 
     struct event a = make_event(600, 1, "bash", "same.txt", "etc", nullptr,
                                 nullptr, nullptr, SYS_write, 0, 0, 9100);
@@ -504,12 +505,13 @@ static void test_set_metrics_identical_events_no_churn()
 // a separate gauge under the same stable labels -- not as a per-event label.
 static void test_last_access_time_is_a_value_not_a_label()
 {
-    PrometheusExporter exp("127.0.0.1:19109", 30);
+    std::atomic<std::time_t> fake_now{1700000000};
+    PrometheusExporter exp("127.0.0.1:0", 30, [&]() { return fake_now.load(); });
     struct event e = make_event(800, 1, "bash", "access.txt", "etc", nullptr,
                                 nullptr, nullptr, SYS_write, 0, 0, 9200);
-    const double before = static_cast<double>(std::time(nullptr));
+    const double before = static_cast<double>(fake_now.load());
     exp.set_metrics(e);
-    const double after = static_cast<double>(std::time(nullptr));
+    const double after = static_cast<double>(fake_now.load());
 
     // No high-cardinality ts label anywhere in the registry.
     for (const auto& family : exp.registry->Collect()) {
@@ -532,7 +534,7 @@ static void test_last_access_time_is_a_value_not_a_label()
     // the stale-timestamp variant where a cache hit skips Set(now).
     const double first_value = access_time;
     assert(exp.last_access_series_add_count == 1);
-    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    fake_now.fetch_add(2);
     exp.set_metrics(e);
     double updated_value = 0.0;
     found = last_access_value_for_file(exp, "/etc/access.txt", updated_value);
@@ -549,7 +551,7 @@ static void test_last_access_time_is_a_value_not_a_label()
 // and /metrics grows monotonically on a long-running process.
 static void test_expired_removes_all_series_for_one_pid()
 {
-    PrometheusExporter exp("127.0.0.1:19110", 0);
+    PrometheusExporter exp("127.0.0.1:0", 0);
     struct event a = make_event(900, 1, "bash", "a.txt", "etc", nullptr,
                                 nullptr, nullptr, SYS_write, 0, 0, 9300);
     struct event b = make_event(900, 1, "bash", "b.txt", "etc", nullptr,
@@ -581,25 +583,50 @@ static void test_expired_removes_all_series_for_one_pid()
 // A hard cap on live identities keeps Prometheus cardinality bounded even when
 // many distinct tuples arrive within one timeout window. The oldest identity
 // is evicted first; repeated events on a live identity never trigger eviction.
+static bool info_has_pid(PrometheusExporter& exp, unsigned int pid)
+{
+    const std::string pid_str = std::to_string(pid);
+    for (const auto& family : exp.registry->Collect()) {
+        if (family.name != "filetrace_info_record") {
+            continue;
+        }
+        for (const auto& metric : family.metric) {
+            for (const auto& label : metric.label) {
+                if (label.name == "pid" && label.value == pid_str) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 static void test_capacity_cap_evicts_oldest()
 {
-    PrometheusExporter exp("127.0.0.1:19111", 3600);
+    std::atomic<std::time_t> fake_now{1700000020};
+    PrometheusExporter exp("127.0.0.1:0", 3600, [&]() { return fake_now.load(); });
     exp.max_series = 3;
+    const std::time_t timestamps[3] = {1700000020, 1700000010, 1700000030};
     for (int i = 0; i < 3; ++i) {
+        fake_now.store(timestamps[i]);
         struct event e = make_event(1000 + i, 1, "bash", "f.txt", "var", "tmp",
                                     nullptr, nullptr, SYS_write, 0, 0, 9400 + i);
         exp.set_metrics(e);
-        std::this_thread::sleep_for(std::chrono::milliseconds(1100));  // distinct timestamps
     }
     assert(info_metric_count(exp) == 3);
     assert(exp.evicted_series_count == 0);
 
-    // A 4th distinct identity evicts exactly the oldest, keeping the cap.
+    // A 4th distinct identity evicts exactly the oldest (PID 1001, middle in key order).
+    fake_now.store(1700000040);
     struct event d = make_event(2000, 1, "bash", "f.txt", "var", "tmp",
                                 nullptr, nullptr, SYS_write, 0, 0, 9500);
     exp.set_metrics(d);
     assert(info_metric_count(exp) == 3);
     assert(exp.evicted_series_count == 1);
+    assert(!info_has_pid(exp, 1001));
+    assert(info_has_pid(exp, 1000));
+    assert(info_has_pid(exp, 1002));
+    assert(info_has_pid(exp, 2000));
 
     std::cout << "  PASS: capacity cap evicts oldest identity" << std::endl;
 }
@@ -608,7 +635,7 @@ static void test_capacity_cap_evicts_oldest()
 // accumulate without eviction.
 static void test_capacity_cap_disabled_when_zero()
 {
-    PrometheusExporter exp("127.0.0.1:19112", 3600);
+    PrometheusExporter exp("127.0.0.1:0", 3600);
     exp.max_series = 0;
 
     constexpr int kCount = 6;
@@ -635,7 +662,7 @@ static void test_capacity_cap_disabled_when_zero()
 // instead of get_full_path()) and safely maps out-of-range flags to "unknown".
 static void test_set_metrics_unknown_flag_else_branch()
 {
-    PrometheusExporter exp("127.0.0.1:19113", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
 
     struct event e_max = make_event(2200, 1, "tool", "raw_name.txt", "dir1", "dir2",
                                     nullptr, nullptr, SYS_NR_MAX, 1000, 2000, 9700);
@@ -662,7 +689,7 @@ static void test_set_metrics_unknown_flag_else_branch()
 // exported info gauge must never carry one. This guards the P1 cardinality fix.
 static void test_info_gauge_has_no_ts_label()
 {
-    PrometheusExporter exp("127.0.0.1:19108", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     struct event e = make_event(700, 1, "bash", "file.txt", "etc", nullptr,
                                 nullptr, nullptr, SYS_write, 0, 0, 9200);
     exp.set_metrics(e);
@@ -688,7 +715,7 @@ static void test_info_gauge_has_no_ts_label()
 // ---- Test: set_metrics for SYS_truncate, SYS_chmod, SYS_chown events ----
 static void test_set_metrics_truncate_chmod_chown()
 {
-    PrometheusExporter exp("127.0.0.1:19114", 30);
+    PrometheusExporter exp("127.0.0.1:0", 30);
     const struct {
         int flag;
         const char* op;
