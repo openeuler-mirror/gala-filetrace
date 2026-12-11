@@ -9,7 +9,9 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <grp.h>
 #include <netinet/in.h>
+#include <pwd.h>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -18,17 +20,13 @@
 #include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+#include <httplib.h>
 #include <nlohmann/json.hpp>
+#include "exporter.hpp"
 #include "post.hpp"
 #include "event_path.hpp"
 #include "filetrace.h"
 #include "logger.hpp"
-
-// The filetrace.cpp unit tests (handle_event(), running_kernel_at_least(),
-// sig_handler()) live in test_filetrace.cpp. That file is included here (it
-// defines no main() of its own) so they run inside this binary without any
-// Makefile changes.
-#include "test_filetrace.cpp"
 
 using json = nlohmann::json;
 
@@ -227,16 +225,21 @@ int main()
     assert(j["ptrace"][0]["cmd"] == "cmdline");
     assert(j["ptrace"][0]["pid"] == 42);
 
-    // get_events_from_queue
+    // get_events_from_queue via public cache_event() contract
     {
-        json ev = json::object();
-        ev["pid"] = 1;
-        std::lock_guard<std::mutex> lk(p.event_queue_mutex);
-        p.event_queue.push(ev);
+        struct event ev{};
+        ev.pid = 1;
+        ev.flag = SYS_write;
+        strncpy(ev.cmd, "writer", sizeof(ev.cmd) - 1);
+        event_set_raw_path(&ev, false, "/etc/hosts");
+        p.cache_data = true;
+        p.cache_event(&ev);
+        p.cache_data = false;
     }
     auto arr = p.get_events_from_queue(1);
     assert(arr.is_array());
     assert(arr.size() == 1);
+    assert(arr[0]["pid"] == 1);
 
     // is_valid_event for SYS_write
     p.conf_list.clear();
@@ -611,10 +614,44 @@ int main()
         strncpy(accepted.cmd, "writer", sizeof(accepted.cmd) - 1);
         event_set_raw_path(&accepted, false, "/etc/hosts");
 
-        json sentinel = {{"filename", "hosts"}};
+        // Double-slash and trailing-slash RAW event paths must match normalized
+        // config entries while preserving the original event path in output,
+        // and trailing-slash dotfiles must still be rejected.
+        {
+            struct event dbl{};
+            dbl.pid = 42;
+            dbl.flag = SYS_unlinkat;
+            strncpy(dbl.cmd, "rm", sizeof(dbl.cmd) - 1);
+            event_set_raw_path(&dbl, false, "/etc//hosts");
+            assert(dispatch.is_valid_event(dbl) == true);
+            json parsed = json::parse(dispatch.convert_to_string(dbl));
+            assert(parsed["file"] == "/etc//hosts");
+
+            struct event trail_dir{};
+            trail_dir.pid = 43;
+            trail_dir.flag = SYS_unlinkat;
+            strncpy(trail_dir.cmd, "rmdir", sizeof(trail_dir.cmd) - 1);
+            event_set_raw_path(&trail_dir, false, "/etc/hosts//");
+            assert(dispatch.is_valid_event(trail_dir) == true);
+            json parsed_trail = json::parse(dispatch.convert_to_string(trail_dir));
+            assert(parsed_trail["file"] == "/etc/hosts//");
+
+            struct event trail_dot{};
+            trail_dot.pid = 44;
+            trail_dot.flag = SYS_unlinkat;
+            strncpy(trail_dot.cmd, "rmdir", sizeof(trail_dot.cmd) - 1);
+            event_set_raw_path(&trail_dot, false, "/etc/.hidden//");
+            assert(dispatch.is_valid_event(trail_dot) == false);
+        }
+
+        struct event sentinel_ev{};
+        sentinel_ev.pid = 9999;
+        sentinel_ev.flag = SYS_write;
+        strncpy(sentinel_ev.cmd, "sentinel", sizeof(sentinel_ev.cmd) - 1);
+        event_set_raw_path(&sentinel_ev, false, "/etc/hosts");
         for (bool verbose : {false, true}) {
             dispatch.verbose = verbose;
-            dispatch.event_queue.push(sentinel);
+            dispatch.cache_event(&sentinel_ev);
             std::ostringstream rejected_output;
             auto *original = std::cout.rdbuf(rejected_output.rdbuf());
 
@@ -647,7 +684,9 @@ int main()
             assert(dispatch.process_event(invalid) == 0);
             std::cout.rdbuf(original);
             assert(rejected_output.str().empty());
-            assert(dispatch.get_events_from_queue(10) == json::array({sentinel}));
+            auto queued = dispatch.get_events_from_queue(10);
+            assert(queued.size() == 1);
+            assert(queued[0]["pid"] == 9999);
         }
 
         // Verbose mode prints accepted events without publishing or caching.
@@ -892,6 +931,222 @@ int main()
             R"({"conf":"/a/b/c/d/e/f","action":"add"})", response);
         assert(response.status == 400);
 
+        // Removing the last monitored path must be rejected (400) without
+        // mutating memory or disk, matching startup/SIGHUP non-empty rules.
+        {
+            PostData p_last;
+            const std::string last_cfg = postdata_tmp_path("gala_test_last_remove.json");
+            {
+                std::ofstream out(last_cfg);
+                out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"config_list":["/etc/hosts"]})" << "\n";
+            }
+            p_last.config_json = last_cfg;
+            assert(p_last.load_config(last_cfg) == 0);
+            httplib::Response r_last;
+            p_last.handle_update_config_request(
+                R"({"conf":"/etc/hosts","action":"remove"})", r_last);
+            assert(r_last.status == 400);
+            assert(p_last.conf_list == std::vector<std::string>({"/etc/hosts"}));
+            {
+                std::ifstream in(last_cfg);
+                json saved;
+                in >> saved;
+                assert(saved["config_list"] == json::array({"/etc/hosts"}));
+            }
+            // Double-slash path at max_dir_level boundary normalizes before check.
+            p_last.max_dir_level = 2;
+            httplib::Response r_slash;
+            p_last.handle_update_config_request(
+                R"({"conf":"/etc//profile/","action":"add"})", r_slash);
+            assert(r_slash.status == 200);
+            assert(p_last.conf_list == std::vector<std::string>({"/etc/hosts", "/etc/profile"}));
+
+            // File permissions (e.g. 0600) must be preserved across write-back
+            // even under umask 0022.
+            {
+                mode_t old_umask = umask(0022);
+                assert(chmod(last_cfg.c_str(), 0600) == 0);
+                httplib::Response r_perm;
+                p_last.handle_update_config_request(
+                    R"({"conf":"/etc/hosts","action":"add"})", r_perm);
+                umask(old_umask);
+                assert(r_perm.status == 200);
+                struct stat st_perm{};
+                assert(stat(last_cfg.c_str(), &st_perm) == 0);
+                assert((st_perm.st_mode & 0777) == 0600);
+            }
+
+            // SIGHUP lowering max_dir_level on disk: update_config must not
+            // persist a path deeper than the on-disk limit that would break restart.
+            {
+                const std::string lvl_cfg = postdata_tmp_path("gala_test_sighup_lvl.json");
+                {
+                    std::ofstream out(lvl_cfg, std::ios::trunc);
+                    out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"max_dir_level":4,"config_list":["/etc/hosts"]})" << "\n";
+                }
+                PostData p_lvl;
+                p_lvl.config_json = lvl_cfg;
+                assert(p_lvl.load_config(lvl_cfg) == 0);
+                {
+                    std::ofstream out(lvl_cfg, std::ios::trunc);
+                    out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"max_dir_level":2,"config_list":["/etc/hosts"]})" << "\n";
+                }
+                assert(p_lvl.reload_config() == 0);
+                httplib::Response r_deep;
+                p_lvl.handle_update_config_request(
+                    R"({"conf":"/a/b/c","action":"add"})", r_deep);
+                assert(r_deep.status == 400);
+                assert(p_lvl.conf_list == std::vector<std::string>({"/etc/hosts"}));
+                PostData p_restart;
+                assert(p_restart.load_config(lvl_cfg) == 0);
+                unlink(lvl_cfg.c_str());
+            }
+
+            // Pre-existing deep paths after SIGHUP lowers max_dir_level must not
+            // block adding valid shallow paths or removing excess deep paths one by one.
+            {
+                const std::string clean_cfg = postdata_tmp_path("gala_test_sighup_cleanup.json");
+                {
+                    std::ofstream out(clean_cfg, std::ios::trunc);
+                    out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"max_dir_level":4,"config_list":["/etc/hosts","/a/b/c","/x/y/z"]})" << "\n";
+                }
+                PostData p_clean;
+                p_clean.config_json = clean_cfg;
+                assert(p_clean.load_config(clean_cfg) == 0);
+                {
+                    std::ofstream out(clean_cfg, std::ios::trunc);
+                    out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"max_dir_level":2,"config_list":["/etc/hosts","/a/b/c","/x/y/z"]})" << "\n";
+                }
+                assert(p_clean.reload_config() == 0);
+
+                httplib::Response r_reject_deep;
+                p_clean.handle_update_config_request(
+                    R"({"conf":"/p/q/r","action":"add"})", r_reject_deep);
+                assert(r_reject_deep.status == 400);
+
+                httplib::Response r_add_shallow;
+                p_clean.handle_update_config_request(
+                    R"({"conf":"/etc/passwd","action":"add"})", r_add_shallow);
+                assert(r_add_shallow.status == 200);
+
+                httplib::Response r_rm1;
+                p_clean.handle_update_config_request(
+                    R"({"conf":"/a/b/c","action":"remove"})", r_rm1);
+                assert(r_rm1.status == 200);
+
+                httplib::Response r_rm2;
+                p_clean.handle_update_config_request(
+                    R"({"conf":"/x/y/z","action":"remove"})", r_rm2);
+                assert(r_rm2.status == 200);
+
+                PostData p_restart;
+                assert(p_restart.load_config(clean_cfg) == 0);
+                unlink(clean_cfg.c_str());
+            }
+
+            // SIGHUP removing max_dir_level on disk falls back to default 4 on restart,
+            // so adding a depth-5 path must be rejected even when runtime max_dir_level is 6.
+            {
+                const std::string omit_cfg = postdata_tmp_path("gala_test_sighup_omit_lvl.json");
+                {
+                    std::ofstream out(omit_cfg, std::ios::trunc);
+                    out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"max_dir_level":6,"config_list":["/etc/hosts"]})" << "\n";
+                }
+                PostData p_omit;
+                p_omit.config_json = omit_cfg;
+                assert(p_omit.load_config(omit_cfg) == 0);
+                {
+                    std::ofstream out(omit_cfg, std::ios::trunc);
+                    out << R"({"host_id":"1","domain_name":"zone1","ragdoll_api":"http://127.0.0.1:8080/api","skip_processes_list":[],"config_list":["/etc/hosts"]})" << "\n";
+                }
+                assert(p_omit.reload_config() == 0);
+                httplib::Response r_omit_deep;
+                p_omit.handle_update_config_request(
+                    R"({"conf":"/a/b/c/d/e","action":"add"})", r_omit_deep);
+                assert(r_omit_deep.status == 400);
+                assert(p_omit.conf_list == std::vector<std::string>({"/etc/hosts"}));
+                PostData p_restart;
+                assert(p_restart.load_config(omit_cfg) == 0);
+                unlink(omit_cfg.c_str());
+            }
+
+            // Concurrent rename processing while config toggles target path:
+            // metrics and JSON serialization must stay race-free and never
+            // report an unmonitored source path for a rename that matched target.
+            const std::string ren_log = postdata_tmp_path("gala_test_rename_race.log");
+            unlink(ren_log.c_str());
+            Logger::init(ren_log, "debug", 0);
+            p_last.exporter_address = "127.0.0.1:0";
+            p_last.cache_timeout_seconds = 30;
+            assert(p_last.exporter_start() == true);
+            p_last.publish = false;
+            p_last.cache_data = false;
+            std::atomic<bool> stop_toggle{false};
+            std::thread toggler([&]() {
+                for (int i = 0; i < 40 && !stop_toggle.load(); ++i) {
+                    p_last.update_config(json{{"conf", "/etc/profile"}, {"action", "remove"}});
+                    p_last.update_config(json{{"conf", "/etc/profile"}, {"action", "add"}});
+                }
+            });
+            struct event ren_ev{};
+            ren_ev.pid = 77;
+            ren_ev.flag = SYS_renameat2;
+            strncpy(ren_ev.cmd, "mv", sizeof(ren_ev.cmd) - 1);
+            event_set_raw_path(&ren_ev, true, "/tmp/unmonitored_src");
+            event_set_raw_path(&ren_ev, false, "/etc/profile");
+            for (int i = 0; i < 120; ++i) {
+                assert(p_last.process_event(ren_ev) == 0);
+            }
+            stop_toggle.store(true);
+            toggler.join();
+            // Ensure at least one accepted rename is observed deterministically.
+            assert(p_last.update_config(json{{"conf", "/etc/profile"}, {"action", "add"}}) == 0);
+            assert(p_last.process_event(ren_ev) == 0);
+            assert(p_last.exporter_ptr->file_access_counter->Value() >= 1.0);
+
+            bool saw_info_profile = false;
+            bool saw_last_access_profile = false;
+            for (const auto &family : p_last.exporter_ptr->registry->Collect()) {
+                for (const auto &metric : family.metric) {
+                    for (const auto &lbl : metric.label) {
+                        if (lbl.name == "file") {
+                            assert(lbl.value != "/tmp/unmonitored_src");
+                            if (lbl.value == "/etc/profile") {
+                                if (family.name == "filetrace_info_record") {
+                                    saw_info_profile = true;
+                                } else if (family.name == "filetrace_info_last_access_seconds") {
+                                    saw_last_access_profile = true;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            assert(saw_info_profile);
+            assert(saw_last_access_profile);
+
+            // Verify every logged JSON payload reported "/etc/profile", never unmonitored_src.
+            {
+                std::ifstream in(ren_log);
+                std::string line;
+                size_t json_count = 0;
+                const std::string marker = "Data: ";
+                while (std::getline(in, line)) {
+                    auto pos = line.find(marker);
+                    if (pos == std::string::npos) {
+                        continue;
+                    }
+                    json payload = json::parse(line.substr(pos + marker.size()));
+                    assert(payload["file"] == "/etc/profile");
+                    assert(payload["old_file"] == "/tmp/unmonitored_src");
+                    ++json_count;
+                }
+                assert(json_count >= 1);
+            }
+            unlink(ren_log.c_str());
+            unlink(last_cfg.c_str());
+        }
+
         unlink(cfg_path.c_str());
     }
 
@@ -924,11 +1179,14 @@ int main()
             req_add["conf"] = "/etc/profile";
             req_add["action"] = "add";
             assert(p_missing.update_config(req_add) == -1);
+            // Failed persistence must leave in-memory config untouched.
+            assert(p_missing.conf_list == std::vector<std::string>({"/etc/hosts"}));
 
             json req_remove;
             req_remove["conf"] = "/etc/hosts";
             req_remove["action"] = "remove";
             assert(p_missing.update_config(req_remove) == -1);
+            assert(p_missing.conf_list == std::vector<std::string>({"/etc/hosts"}));
 
             assert(stat(missing_tmp.c_str(), &st) != 0);
             assert(stat(missing_cfg.c_str(), &st) != 0);
@@ -937,6 +1195,7 @@ int main()
             p_missing.handle_update_config_request(
                 R"({"conf":"/etc/bashrc","action":"add"})", resp);
             assert(resp.status == 500);
+            assert(p_missing.conf_list == std::vector<std::string>({"/etc/hosts"}));
         }
 
         // Subcase B: target directory is read-only / unwritable (EACCES)
@@ -1080,40 +1339,29 @@ int main()
             unlink(parent_file.c_str());
 
             const std::string base_dir = "/tmp/gala_test_update_cfg_tmpdir_" + pid_suffix;
-            const std::string cfg_file = base_dir + "/config.json";
-            const std::string tmp_dir = cfg_file + ".tmp";
-            rmdir(tmp_dir.c_str());
-            unlink(cfg_file.c_str());
+            const std::string cfg_dir = base_dir + "/config.json";
+            rmdir(cfg_dir.c_str());
             rmdir(base_dir.c_str());
 
             assert(mkdir(base_dir.c_str(), 0755) == 0);
-            {
-                std::ofstream out(cfg_file);
-                out << R"({"host_id":"1","config_list":["/etc/hosts"]})" << "\n";
-                assert(out.good());
-            }
-            assert(mkdir(tmp_dir.c_str(), 0755) == 0);
+            assert(mkdir(cfg_dir.c_str(), 0755) == 0);
 
+            // Target path is a directory: rename() fails with EISDIR and cleans
+            // up the temporary file created by mkstemp().
             PostData p_tmpdir;
-            p_tmpdir.config_json = cfg_file;
+            p_tmpdir.config_json = cfg_dir;
             p_tmpdir.config_json_obj = {
                 {"host_id", "1"},
                 {"config_list", json::array({"/etc/hosts"})}
             };
             p_tmpdir.conf_list = {"/etc/hosts"};
             assert(p_tmpdir.update_config(req_add) == -1);
-
-            {
-                std::ifstream in(cfg_file);
-                json saved;
-                in >> saved;
-                assert(saved.value("host_id", std::string()) == "1");
-                assert(saved["config_list"].size() == 1);
-                assert(saved["config_list"][0] == "/etc/hosts");
+            assert(p_tmpdir.conf_list == std::vector<std::string>({"/etc/hosts"}));
+            for (const auto &entry : std::filesystem::directory_iterator(base_dir)) {
+                assert(entry.path().filename() == "config.json");
             }
 
-            rmdir(tmp_dir.c_str());
-            unlink(cfg_file.c_str());
+            rmdir(cfg_dir.c_str());
             rmdir(base_dir.c_str());
         }
 
@@ -1296,7 +1544,7 @@ int main()
             bool threw = false;
             std::string err_msg;
             try {
-                PostData bad_ctor(nullptr, "");
+                PostData bad_ctor(-1, "");
             } catch (const std::runtime_error &ex) {
                 threw = true;
                 err_msg = ex.what();
@@ -1312,7 +1560,7 @@ int main()
             bool threw = false;
             std::string err_msg;
             try {
-                PostData bad_ctor(nullptr, missing_cfg);
+                PostData bad_ctor(-1, missing_cfg);
             } catch (const std::runtime_error &ex) {
                 threw = true;
                 err_msg = ex.what();
@@ -1331,7 +1579,7 @@ int main()
             bool threw = false;
             std::string err_msg;
             try {
-                PostData bad_ctor(nullptr, bad_json_cfg);
+                PostData bad_ctor(-1, bad_json_cfg);
             } catch (const std::runtime_error &ex) {
                 threw = true;
                 err_msg = ex.what();
@@ -1350,7 +1598,7 @@ int main()
             bool threw = false;
             std::string err_msg;
             try {
-                PostData bad_ctor(nullptr, invalid_cfg);
+                PostData bad_ctor(-1, invalid_cfg);
             } catch (const std::runtime_error &ex) {
                 threw = true;
                 err_msg = ex.what();
@@ -1380,22 +1628,21 @@ int main()
             bool threw = false;
             std::string err_msg;
             try {
-                PostData bad_ctor(nullptr, valid_cfg, true, "/etc/hosts");
+                PostData bad_ctor(-1, valid_cfg, true, "/etc/hosts");
             } catch (const std::runtime_error &ex) {
                 threw = true;
                 err_msg = ex.what();
             }
             assert(threw);
-            assert(err_msg == "eBPF skeleton is null!");
+            assert(err_msg == "Failed to get exec_map fd!");
         }
 
-        // 5. Non-null skel with null exec_map (bpf_map__fd returns -EINVAL < 0)
+        // 5. Negative exec_map_fd fails with the same guard
         {
-            struct filetrace_bpf dummy_skel{};
             bool threw = false;
             std::string err_msg;
             try {
-                PostData bad_ctor(&dummy_skel, valid_cfg);
+                PostData bad_ctor(-2, valid_cfg);
             } catch (const std::runtime_error &ex) {
                 threw = true;
                 err_msg = ex.what();
@@ -1539,7 +1786,7 @@ int main()
         memset(&pi, 0, sizeof(pi));
         unsigned int my_pid = static_cast<unsigned int>(getpid());
         assert(pc.get_procinfo_by_pid_from_system(&pi, my_pid) == 0);
-        assert(pi.pid == static_cast<unsigned int>(getppid()));
+        assert(pi.ppid == static_cast<unsigned int>(getppid()));
         assert(strlen(pi.comm) > 0);
         // The generation carried by a real event must map to /proc starttime.
         // /proc reports starttime in USER_HZ ticks while an event carries
@@ -1885,16 +2132,18 @@ int main()
         };
 
         auto clear_events = [](PostData &pd) {
-            std::lock_guard<std::mutex> lk(pd.event_queue_mutex);
-            while (!pd.event_queue.empty()) {
-                pd.event_queue.pop();
+            while (!pd.get_events_from_queue(100).empty()) {
             }
         };
 
         auto push_dummy_events = [](PostData &pd, int n, int start_id) {
-            std::lock_guard<std::mutex> lk(pd.event_queue_mutex);
             for (int i = 0; i < n; ++i) {
-                pd.event_queue.push(json{{"id", start_id + i}, {"file", "/etc/hosts"}});
+                struct event ev{};
+                ev.pid = static_cast<unsigned int>(start_id + i);
+                ev.flag = SYS_write;
+                strncpy(ev.cmd, "dummy", sizeof(ev.cmd) - 1);
+                event_set_raw_path(&ev, false, "/etc/hosts");
+                pd.cache_event(&ev);
             }
         };
 
@@ -1982,8 +2231,8 @@ int main()
                 assert(body["status"] == "ok");
                 assert(body["count"] == 10);
                 assert(body["events"].size() == 10);
-                assert(body["events"][0]["id"] == 0);
-                assert(body["events"][9]["id"] == 9);
+                assert(body["events"][0]["pid"] == 0);
+                assert(body["events"][9]["pid"] == 9);
 
                 auto res_empty_param = cli.Get("/monitor_file_status?count=");
                 assert(res_empty_param && res_empty_param->status == 200);
@@ -1991,8 +2240,8 @@ int main()
                 assert(body2["status"] == "ok");
                 assert(body2["count"] == 2);
                 assert(body2["events"].size() == 2);
-                assert(body2["events"][0]["id"] == 10);
-                assert(body2["events"][1]["id"] == 11);
+                assert(body2["events"][0]["pid"] == 10);
+                assert(body2["events"][1]["pid"] == 11);
 
                 auto res_now_empty = cli.Get("/monitor_file_status");
                 assert(res_now_empty && res_now_empty->status == 204);
@@ -2007,8 +2256,8 @@ int main()
                 assert(body["status"] == "ok");
                 assert(body["count"] == 3);
                 assert(body["events"].size() == 3);
-                assert(body["events"][0]["id"] == 100);
-                assert(body["events"][2]["id"] == 102);
+                assert(body["events"][0]["pid"] == 100);
+                assert(body["events"][2]["pid"] == 102);
 
                 clear_events(srv);
                 push_dummy_events(srv, 15, 200);
@@ -2018,8 +2267,8 @@ int main()
                 assert(body_max["status"] == "ok");
                 assert(body_max["count"] == 15);
                 assert(body_max["events"].size() == 15);
-                assert(body_max["events"][0]["id"] == 200);
-                assert(body_max["events"][14]["id"] == 214);
+                assert(body_max["events"][0]["pid"] == 200);
+                assert(body_max["events"][14]["pid"] == 214);
             }
 
             // GET /monitor_file_status non-numeric / overflow count falls back to 10
@@ -2031,7 +2280,7 @@ int main()
                 json body_alpha = json::parse(res_alpha->body);
                 assert(body_alpha["count"] == 10);
                 assert(body_alpha["events"].size() == 10);
-                assert(body_alpha["events"][0]["id"] == 300);
+                assert(body_alpha["events"][0]["pid"] == 300);
 
                 clear_events(srv);
                 push_dummy_events(srv, 12, 400);
@@ -2040,7 +2289,7 @@ int main()
                 json body_overflow = json::parse(res_overflow->body);
                 assert(body_overflow["count"] == 10);
                 assert(body_overflow["events"].size() == 10);
-                assert(body_overflow["events"][0]["id"] == 400);
+                assert(body_overflow["events"][0]["pid"] == 400);
             }
 
             // GET /monitor_file_status out-of-bounds count (<= 0 or > max_event_queue_size) falls back to 10
@@ -2120,7 +2369,8 @@ int main()
         }
 
         // Case 4: stopping immediately after spawning the server thread (across
-        // varying startup delays) must neither abort nor hang.
+        // varying startup delays) must neither abort, hang, nor leak the bound
+        // listening socket fd.
         {
             const int delays_us[] = {0, 0, 50, 200, 500, 1000, 2000, 5000};
             for (int delay_us : delays_us) {
@@ -2136,6 +2386,20 @@ int main()
                 srv_fast.stop_http_server();
                 srv_thread.join();
                 assert(!srv_fast.is_http_server_running());
+
+                // Verify the listening socket was closed (no leaked fd holding
+                // the port open): a fresh bind without SO_REUSEADDR must succeed.
+                int probe_fd = socket(AF_INET, SOCK_STREAM, 0);
+                assert(probe_fd >= 0);
+                struct sockaddr_in probe_addr{};
+                probe_addr.sin_family = AF_INET;
+                probe_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                probe_addr.sin_port = htons(static_cast<uint16_t>(srv_fast.port));
+                int bind_rc = bind(probe_fd,
+                                   reinterpret_cast<struct sockaddr *>(&probe_addr),
+                                   sizeof(probe_addr));
+                close(probe_fd);
+                assert(bind_rc == 0);
             }
         }
 
@@ -2147,6 +2411,77 @@ int main()
             srv_prestop.stop_http_server();
             srv_prestop.start_http_server();
             assert(!srv_prestop.is_http_server_running());
+        }
+
+        // Case 6: duplicate start_http_server() while already running returns
+        // immediately without clobbering the active server pointer or state.
+        {
+            PostData srv_dup;
+            srv_dup.conf_list = {"/etc/hosts"};
+            srv_dup.server = "127.0.0.1";
+            srv_dup.port = allocate_free_port();
+
+            std::thread srv_thread(&PostData::start_http_server, &srv_dup);
+            assert(wait_for_server(srv_dup));
+
+            // Second start must be a no-op and leave the running server intact.
+            srv_dup.start_http_server();
+            assert(srv_dup.is_http_server_running());
+
+            httplib::Client cli("127.0.0.1", srv_dup.port);
+            cli.set_connection_timeout(3, 0);
+            cli.set_read_timeout(3, 0);
+            auto res = cli.Get("/filetrace");
+            assert(res && res->status == 200);
+
+            srv_dup.stop_http_server();
+            srv_thread.join();
+            assert(!srv_dup.is_http_server_running());
+        }
+
+        // Case 7: a failed bind_to_port() returns to Idle so the same PostData
+        // instance can retry starting once the port becomes free.
+        {
+            int blocker_fd = socket(AF_INET, SOCK_STREAM, 0);
+            assert(blocker_fd >= 0);
+            struct sockaddr_in blocker_addr{};
+            blocker_addr.sin_family = AF_INET;
+            blocker_addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+            blocker_addr.sin_port = 0;
+            assert(bind(blocker_fd,
+                        reinterpret_cast<struct sockaddr *>(&blocker_addr),
+                        sizeof(blocker_addr)) == 0);
+            assert(listen(blocker_fd, 1) == 0);
+            socklen_t len = sizeof(blocker_addr);
+            assert(getsockname(blocker_fd,
+                               reinterpret_cast<struct sockaddr *>(&blocker_addr),
+                               &len) == 0);
+            int busy_port = ntohs(blocker_addr.sin_port);
+            assert(busy_port > 0);
+
+            PostData srv_retry;
+            srv_retry.conf_list = {"/etc/hosts"};
+            srv_retry.server = "127.0.0.1";
+            srv_retry.port = busy_port;
+
+            // First start fails to bind and returns synchronously.
+            srv_retry.start_http_server();
+            assert(!srv_retry.is_http_server_running());
+
+            // Release the port and retry on the same instance.
+            close(blocker_fd);
+            std::thread srv_thread(&PostData::start_http_server, &srv_retry);
+            assert(wait_for_server(srv_retry));
+
+            httplib::Client cli("127.0.0.1", srv_retry.port);
+            cli.set_connection_timeout(3, 0);
+            cli.set_read_timeout(3, 0);
+            auto res = cli.Get("/filetrace");
+            assert(res && res->status == 200);
+
+            srv_retry.stop_http_server();
+            srv_thread.join();
+            assert(!srv_retry.is_http_server_running());
         }
 
         std::cout << "  PASS: start_http_server unit tests" << std::endl;
@@ -2410,14 +2745,6 @@ int main()
         std::cout << "  PASS: PostData::reload_config unit tests" << std::endl;
     }
 
-    // filetrace.cpp tests (see test_filetrace.cpp)
-    run_filetrace_handle_event_tests();
-    run_filetrace_tui_stats_tests();
-    run_filetrace_kernel_version_tests();
-    run_filetrace_notify_probe_tests();
-    run_filetrace_sig_handler_tests();
-    run_filetrace_sighup_reload_tests();
-
-    std::cout << "All PostData and filetrace unit tests passed." << std::endl;
+    std::cout << "All PostData unit tests passed." << std::endl;
     return 0;
 }

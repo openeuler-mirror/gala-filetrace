@@ -180,11 +180,6 @@ bool TuiApp::read_proc_usage(unsigned int pid, double total_mem_kb,
     return true;
 }
 
-struct UsageSample {
-    unsigned long long utime = 0, stime = 0;
-    bool have = false;
-};
-
 void TuiApp::sample_proc_usage()
 {
     static double total_mem_kb = 0, hz = 0;
@@ -196,16 +191,15 @@ void TuiApp::sample_proc_usage()
         total_mem_kb = read_total_mem_kb();
     }
 
-    static std::map<unsigned int, UsageSample> prev;
-    static std::map<unsigned int, UsageSample> cur;
-    std::swap(prev, cur);
-    cur.clear();
+    std::swap(prev_usage_samples_, cur_usage_samples_);
+    cur_usage_samples_.clear();
 
     for (auto &row : proc_rows_) {
         UsageSample s;
-        bool have_prev = prev.count(row.pid) && prev[row.pid].have;
-        unsigned long long utime = have_prev ? prev[row.pid].utime : 0;
-        unsigned long long stime = have_prev ? prev[row.pid].stime : 0;
+        auto prev_it = prev_usage_samples_.find(row.pid);
+        bool have_prev = prev_it != prev_usage_samples_.end() && prev_it->second.have;
+        unsigned long long utime = have_prev ? prev_it->second.utime : 0;
+        unsigned long long stime = have_prev ? prev_it->second.stime : 0;
         ProcUsage u;
         bool ok = read_proc_usage(row.pid, total_mem_kb,
                                   &utime, &stime, hz, have_prev, &u);
@@ -217,17 +211,17 @@ void TuiApp::sample_proc_usage()
         } else if (have_prev) {
             // carry the last good sample forward so the delta baseline
             // survives transient read failures (e.g. pid vanished mid-tick)
-            s.utime = prev[row.pid].utime;
-            s.stime = prev[row.pid].stime;
+            s.utime = prev_it->second.utime;
+            s.stime = prev_it->second.stime;
             s.have = true;
         }
-        cur[row.pid] = s;
+        cur_usage_samples_[row.pid] = s;
     }
 
     // drop usage for pids that left the table so the map cannot grow
     // without bound across long sessions
     for (auto it = usage_.begin(); it != usage_.end();) {
-        if (cur.count(it->first) == 0) {
+        if (cur_usage_samples_.count(it->first) == 0) {
             it = usage_.erase(it);
         } else {
             ++it;
@@ -250,24 +244,7 @@ void TuiApp::sample_once()
     // the rows by the previous sample's numbers
     sample_proc_usage();
     sort_rows();
-    // the selection tracks a pid, but the cursor is an index into
-    // proc_rows_: re-sorting (new events, changed order) moves rows, so
-    // re-locate the selected process after every refresh; if it exited,
-    // clear the selection instead of pointing at an unrelated row
-    if (selection_active_ && selected_pid_ != 0) {
-        bool found = false;
-        for (int idx = 0; idx < (int)proc_rows_.size(); idx++) {
-            if (proc_rows_[idx].pid == selected_pid_) {
-                proc_cursor_ = idx;
-                found = true;
-                break;
-            }
-        }
-        if (!found) {
-            selection_active_ = false;
-            selected_pid_ = 0;
-        }
-    }
+    sync_selection_cursor();
     clamp_cursors();
 
     // The device table can shrink between ticks (LRU eviction) or the
@@ -449,12 +426,12 @@ void TuiApp::render()
     erase();
     getmaxyx(stdscr, rows_, cols_);
 
-    if (page_ == Page::Help) {
+    if (std::holds_alternative<HelpPage>(page_)) {
         render_help();
         return;
     }
-    if (page_ == Page::Detail) {
-        render_detail();
+    if (const auto *detail = std::get_if<DetailPage>(&page_)) {
+        render_detail(detail->pid);
         return;
     }
 
@@ -622,7 +599,7 @@ void TuiApp::render_procs()
             continue;
         }
         const ProcStat &p = proc_rows_[idx];
-        bool selected = selection_active_ && idx == proc_cursor_;
+        bool selected = selected_pid_.has_value() && idx == proc_cursor_;
         if (selected || (focus_ == Focus::Procs && idx == proc_cursor_)) {
             attron(selected ? COLOR_PAIR(2) | A_BOLD : A_REVERSE);
         }
@@ -712,11 +689,11 @@ void TuiApp::render_help()
     refresh();
 }
 
-void TuiApp::render_detail()
+void TuiApp::render_detail(unsigned int detail_pid)
 {
     const ProcStat *p = nullptr;
     for (auto &row : proc_rows_) {
-        if (row.pid == detail_pid_) {
+        if (row.pid == detail_pid) {
             p = &row;
             break;
         }
@@ -725,7 +702,7 @@ void TuiApp::render_detail()
     mvprintw(0, 0, "Process Detail");
     attroff(A_BOLD);
     if (!p) {
-        mvprintw(2, 2, "process %u has exited; press Esc to go back", detail_pid_);
+        mvprintw(2, 2, "process %u has exited; press Esc to go back", detail_pid);
         refresh();
         return;
     }
@@ -758,6 +735,24 @@ void TuiApp::render_detail()
 // sorting controls
 // ---------------------------------------------------------------------------
 
+void TuiApp::sync_selection_cursor()
+{
+    // the selection tracks a pid, but the cursor is an index into
+    // proc_rows_: re-sorting (refresh or manual sort) moves rows, so
+    // re-locate the selected process; if it exited, clear the selection
+    // instead of pointing at an unrelated row
+    if (!selected_pid_.has_value()) {
+        return;
+    }
+    for (int idx = 0; idx < (int)proc_rows_.size(); idx++) {
+        if (proc_rows_[idx].pid == *selected_pid_) {
+            proc_cursor_ = idx;
+            return;
+        }
+    }
+    selected_pid_.reset();
+}
+
 // s / S: cycle OPS -> %MEM -> %CPU (spec order), resetting to descending.
 void TuiApp::cycle_sort()
 {
@@ -775,6 +770,7 @@ void TuiApp::cycle_sort()
     }
     sort_desc_ = true;
     sort_rows();
+    sync_selection_cursor();
     clamp_cursors();
 }
 
@@ -783,6 +779,7 @@ void TuiApp::reverse_sort()
 {
     sort_desc_ = !sort_desc_;
     sort_rows();
+    sync_selection_cursor();
     clamp_cursors();
 }
 
@@ -797,6 +794,7 @@ void TuiApp::set_sort_column(SortColumn col)
         sort_desc_ = true;
     }
     sort_rows();
+    sync_selection_cursor();
     clamp_cursors();
 }
 
@@ -817,7 +815,7 @@ void TuiApp::handle_mouse(const MouseEvent &ev)
     int mx = ev.x, my = ev.y;
 
     // header row: sortable column click sorts
-    if (page_ == Page::Main && my == proc_header_y_) {
+    if (std::holds_alternative<MainPage>(page_) && my == proc_header_y_) {
         for (int i = 0; i < kNumCols; i++) {
             if (mx >= col_x_[i] && mx < col_x_[i] + col_w_[i]) {
                 const char *title = kColumns[i].title;
@@ -831,7 +829,7 @@ void TuiApp::handle_mouse(const MouseEvent &ev)
         return;
     }
 
-    if (page_ != Page::Main) {
+    if (!std::holds_alternative<MainPage>(page_)) {
         return;
     }
 
@@ -845,20 +843,17 @@ void TuiApp::handle_mouse(const MouseEvent &ev)
         if (idx < (int)proc_rows_.size()) {
             proc_cursor_ = idx;
             selected_pid_ = proc_rows_[idx].pid;
-            selection_active_ = true;
         } else {
             // Clicking an empty row inside the panel (e.g. the table has
             // fewer rows than fit on screen) must clear the selection just
             // like a click below the table. Returning here without clearing
             // left a stale selection pointing at a process the user did not
             // click.
-            selection_active_ = false;
-            selected_pid_ = 0;
+            selected_pid_.reset();
         }
         return;
     }
-    selection_active_ = false;
-    selected_pid_ = 0;
+    selected_pid_.reset();
 }
 
 
@@ -867,7 +862,6 @@ void TuiApp::move_proc_cursor(int delta)
     if (proc_rows_.empty()) {
         return;
     }
-    selection_active_ = true;
     proc_cursor_ += delta;
     if (proc_cursor_ < 0) {
         proc_cursor_ = 0;
@@ -924,54 +918,50 @@ void TuiApp::open_detail()
         proc_cursor_ >= (int)proc_rows_.size()) {
         return;
     }
-    detail_pid_ = proc_rows_[proc_cursor_].pid;
-    page_ = Page::Detail;
+    page_ = DetailPage{proc_rows_[proc_cursor_].pid};
 }
 
 // Esc semantics: help/detail go back; in the main view first clear the
 // selection, and quit only when nothing is selected.
 void TuiApp::escape()
 {
-    switch (page_) {
-        case Page::Help:
-        case Page::Detail:
-            page_ = Page::Main;
-            break;
-        case Page::Main:
-        default:
-            if (selection_active_) {
-                selection_active_ = false;
-                selected_pid_ = 0;
+    std::visit([this](const auto &p) {
+        using T = std::decay_t<decltype(p)>;
+        if constexpr (std::is_same_v<T, HelpPage> || std::is_same_v<T, DetailPage>) {
+            page_ = MainPage{};
+        } else {
+            if (selected_pid_.has_value()) {
+                selected_pid_.reset();
             } else {
                 running_ = false;
             }
-            break;
-    }
+        }
+    }, page_);
 }
 
 void TuiApp::handle_key(int ch)
 {
     // Help / detail pages: limited keys, sampling keeps running.
-    if (page_ == Page::Help) {
+    if (std::holds_alternative<HelpPage>(page_)) {
         switch (ch) {
             case 'h':
             case '?':
             case 27:            // Esc
             case 'q':
-                page_ = Page::Main;
+                page_ = MainPage{};
                 break;
             default:
                 break;
         }
         return;
     }
-    if (page_ == Page::Detail) {
+    if (std::holds_alternative<DetailPage>(page_)) {
         switch (ch) {
             case 27:            // Esc
             case '\n':
             case '\r':
             case KEY_ENTER:
-                page_ = Page::Main;
+                page_ = MainPage{};
                 break;
             default:
                 break;
@@ -986,7 +976,7 @@ void TuiApp::handle_key(int ch)
             break;
         case 'h':
         case '?':
-            page_ = Page::Help;
+            page_ = HelpPage{};
             break;
         case '\t':
             focus_ = focus_ == Focus::Procs ? Focus::Devices : Focus::Procs;
@@ -1020,7 +1010,6 @@ void TuiApp::handle_key(int ch)
                 proc_cursor_ = 0;
                 // keep the pid anchor in sync, or the next refresh would
                 // relocate the cursor back to the previously selected row
-                selection_active_ = true;
                 selected_pid_ = proc_rows_[proc_cursor_].pid;
                 clamp_cursors();
             }
@@ -1033,7 +1022,6 @@ void TuiApp::handle_key(int ch)
             } else if (!proc_rows_.empty()) {
                 proc_cursor_ = (int)proc_rows_.size() - 1;
                 // keep the pid anchor in sync (see KEY_HOME)
-                selection_active_ = true;
                 selected_pid_ = proc_rows_[proc_cursor_].pid;
                 clamp_cursors();
             }
@@ -1074,5 +1062,30 @@ void TuiApp::handle_key(int ch)
             break;
         default:
             break;
+    }
+}
+
+namespace {
+
+std::atomic<TuiApp *> g_active_tui{nullptr};
+
+} // namespace
+
+void tui_set_active_app(TuiApp *tui)
+{
+    g_active_tui.store(tui, std::memory_order_release);
+}
+
+TuiApp *tui_get_active_app()
+{
+    return g_active_tui.load(std::memory_order_acquire);
+}
+
+void tui_sig_handler(int sig)
+{
+    (void)sig;
+    TuiApp *tui = g_active_tui.load(std::memory_order_acquire);
+    if (tui) {
+        tui->request_stop();
     }
 }

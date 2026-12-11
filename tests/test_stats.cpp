@@ -716,6 +716,11 @@ static void test_per_file_global_budget()
 
 static void test_snapshot_copy_on_write()
 {
+    static_assert(
+        std::is_same_v<decltype(ProcStat::per_file),
+                       std::shared_ptr<const std::map<std::string, uint64_t>>>,
+        "ProcStat::per_file must be a pointer to const map");
+
     TraceStats stats({"/etc/hosts"});
     struct event e = make_event(100, "bash", "hosts", SYS_write);
 
@@ -922,6 +927,28 @@ static void test_match_monitor_path_basename()
     std::cout << "test_match_monitor_path_basename passed" << std::endl;
 }
 
+static void test_double_slash_normalized()
+{
+    TraceStats stats({"/etc//nginx/", "/etc"});
+    assert(stats.monitor_paths().size() == 2);
+    assert(TraceStats::match_monitor_path(stats.monitor_paths(), "/etc/nginx/site.conf") ==
+           "/etc/nginx");
+    assert(TraceStats::match_monitor_path(stats.monitor_paths(), "/etc//nginx//site.conf") ==
+           "/etc/nginx");
+
+    struct event e = make_event(101, "nginx", "site.conf", SYS_write);
+    stats.on_event(e, "/etc//nginx/");
+    StatsSnapshot snap = stats.snapshot();
+    bool found = false;
+    for (const auto &d : snap.devices) {
+        if (d.path == "/etc/nginx" && d.ops == 1) {
+            found = true;
+        }
+    }
+    assert(found);
+    std::cout << "test_double_slash_normalized passed" << std::endl;
+}
+
 int main()
 {
     test_event_path_rebuild();
@@ -941,6 +968,7 @@ int main()
     test_match_monitor_path_overlap();
     test_match_monitor_path_catch_all();
     test_match_monitor_path_basename();
+    test_double_slash_normalized();
     test_empty_monitor_path_ignored();
     test_cache_first_use();
     test_cmd_refresh_on_exec();

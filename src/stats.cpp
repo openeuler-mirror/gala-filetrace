@@ -152,6 +152,7 @@ std::string TraceStats::match_monitor_path(const std::vector<std::string> &paths
     if (full_path.empty()) {
         return std::string();
     }
+    const std::string norm_path = normalize_monitor_path(full_path);
 
     // Most specific configured ancestor wins. Longest match is what makes
     // nested configs (/etc plus /etc/nginx) attribute an event below
@@ -170,10 +171,10 @@ std::string TraceStats::match_monitor_path(const std::vector<std::string> &paths
         }
         // component-boundary prefix test: "/etc" matches "/etc" and
         // "/etc/nginx.conf", not "/etcetera"
-        bool hit = full_path == p ||
-                   (full_path.size() > p.size() &&
-                    full_path.compare(0, p.size(), p) == 0 &&
-                    full_path[p.size()] == '/');
+        bool hit = norm_path == p ||
+                   (norm_path.size() > p.size() &&
+                    norm_path.compare(0, p.size(), p) == 0 &&
+                    norm_path[p.size()] == '/');
         if (hit && p.size() > matched.size()) {
             matched = p;
         }
@@ -194,10 +195,7 @@ TraceStats::TraceStats(std::vector<std::string> monitor_paths)
             // an empty configured path is meaningless input, not "/"
             continue;
         }
-        std::string norm = p;
-        while (norm.size() > 1 && norm.back() == '/') {
-            norm.pop_back();
-        }
+        std::string norm = normalize_monitor_path(p);
         paths_.push_back(norm);
         if (!monitor_paths_.insert(norm).second) {
             // duplicate configured path: one devices_ entry is enough
@@ -225,10 +223,7 @@ void TraceStats::on_event(const struct event &e, const std::string &path)
     // normalize the incoming path the same way the constructor normalizes
     // configured paths, so both build identical devices_ keys (a configured
     // "/var/log/" and events on it must not create two entries)
-    std::string norm = path;
-    while (norm.size() > 1 && norm.back() == '/') {
-        norm.pop_back();
-    }
+    std::string norm = normalize_monitor_path(path);
     if (norm.empty()) {
         std::lock_guard<std::mutex> lock(mutex_);
         dropped_events_++;
@@ -246,14 +241,14 @@ void TraceStats::on_event(const struct event &e, const std::string &path)
     if (procs_.size() >= MAX_PROC_ENTRIES && procs_.find(e.pid) == procs_.end()) {
         evict_lru(procs_, MAX_PROC_ENTRIES,
                   [](const auto &) { return true; },
-                  [this](const ProcStat &victim) {
+                  [this](const LiveProcStat &victim) {
                       // its per_file table leaves with it
                       if (victim.per_file) {
                           per_file_entries_ -= victim.per_file->size();
                       }
                   });
     }
-    ProcStat &p = procs_[e.pid];
+    LiveProcStat &p = procs_[e.pid];
     p.pid = e.pid;
     p.ppid = e.ppid;
     {
@@ -392,7 +387,7 @@ void TraceStats::enforce_per_file_budget(unsigned int keep_pid)
         if (per_file_entries_ <= target) {
             return;
         }
-        ProcStat &p = procs_[victim.second];
+        LiveProcStat &p = procs_[victim.second];
         size_t keep = std::max<size_t>(p.per_file->size() / 2, 1);
         per_file_entries_ -= trim_table(p.per_file, keep, veto);
     }
@@ -407,7 +402,7 @@ void TraceStats::enforce_per_file_budget(unsigned int keep_pid)
         if (per_file_entries_ <= target) {
             return;
         }
-        ProcStat &p = procs_[victim.second];
+        LiveProcStat &p = procs_[victim.second];
         size_t keep = std::max<size_t>(p.per_file->size() / 2, 1);
         per_file_entries_ -= trim_table(p.per_file, keep, all);
     }
@@ -438,9 +433,19 @@ std::shared_ptr<const StatsSnapshot> TraceStats::snapshot_shared() const
         }
         pub->procs.reserve(procs_.size());
         for (const auto &kv : procs_) {
-            // copies the ProcStat shell and shares its per_file table;
+            // copies the ProcStat shell and shares its per_file table as const;
             // the producer clones that table on its next write
-            pub->procs.push_back(kv.second);
+            const LiveProcStat &src = kv.second;
+            ProcStat out;
+            out.pid = src.pid;
+            out.ppid = src.ppid;
+            out.cmd = src.cmd;
+            out.uid = src.uid;
+            out.ops = src.ops;
+            out.per_file = src.per_file;
+            out.last_active_ms = src.last_active_ms;
+            out.last_seq = src.last_seq;
+            pub->procs.push_back(std::move(out));
         }
         // read the generation under the same lock, so a mutation that
         // lands right after the unlock is seen as a newer generation and

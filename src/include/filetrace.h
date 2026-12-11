@@ -87,7 +87,7 @@ struct event {
 
 //save parent process info
 struct pinfo_t {
-    unsigned int pid;       // parent pid
+    unsigned int ppid;      // parent pid
     // Generation of this process and of its parent: user space compares the
     // former with the event's start_time to reject an entry left behind by a
     // process whose PID has since been recycled.

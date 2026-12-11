@@ -78,11 +78,11 @@ struct ProcStat {
     // thread) and is bounded: one table of at most MAX_PER_FILE_ENTRIES
     // entries per process per published generation, ~4 us worst case.
     //
-    // Never null for entries produced by on_event(). The pointee is
-    // deliberately NOT const-qualified: writing through a pointer that was
-    // de-consted from a const-declared object is UB, so the "read only"
-    // contract for snapshot holders is by convention instead.
-    std::shared_ptr<std::map<std::string, uint64_t>> per_file;
+    // Never null for entries produced by on_event(). Snapshot holders receive
+    // a pointer-to-const so the shared copy-on-write table cannot be mutated
+    // through a published snapshot; TraceStats mutates it exclusively through
+    // its internal LiveProcStat's non-const shared_ptr when use_count() == 1.
+    std::shared_ptr<const std::map<std::string, uint64_t>> per_file;
     uint64_t last_active_ms = 0;            // wall clock ms of last event
     uint64_t last_seq = 0;                  // monotonic event seq for LRU
 };
@@ -100,9 +100,10 @@ class TraceStats {
 public:
     explicit TraceStats(std::vector<std::string> monitor_paths);
 
-    // Feed one BPF event. path is the rebuilt event path (see event_path());
-    // any path is accepted: paths outside the configured monitor set get
-    // their own devices_ entry, and an empty path counts as dropped.
+    // Feed one BPF event under the given aggregation key (typically a matched
+    // monitor path from match_monitor_path(), or a rebuilt event path).
+    // Any non-empty path is accepted (keys outside the configured monitor set
+    // get their own devices_ entry); an empty path counts as dropped.
     void on_event(const struct event &e, const std::string &path);
 
     // Publish the current aggregate state.
@@ -145,9 +146,10 @@ public:
 
     // Decode the primary full path from an event (empty if status != EVENT_PATH_OK).
     // Pure path reconstruction: the result is NOT matched against the
-    // configured monitor paths here. The caller decides whether the
-    // event is monitored; on_event() counts non-matching paths under
-    // their own key, and empty-path events are counted as dropped.
+    // configured monitor paths here. The caller decides whether to map it onto
+    // a configured monitor path via match_monitor_path(), ignore unmatched
+    // paths, or pass it directly to on_event(); passing an empty path to
+    // on_event() counts the event as dropped.
     static std::string event_path(const struct event &e);
 
     // Map a rebuilt event path onto the configured monitor path it belongs
@@ -169,10 +171,21 @@ private:
     // holds mutex_.
     void enforce_per_file_budget(unsigned int keep_pid);
 
+    struct LiveProcStat {
+        unsigned int pid = 0;
+        unsigned int ppid = 0;
+        std::string cmd;
+        unsigned int uid = 0;
+        uint64_t ops = 0;
+        std::shared_ptr<std::map<std::string, uint64_t>> per_file;
+        uint64_t last_active_ms = 0;
+        uint64_t last_seq = 0;
+    };
+
     mutable std::mutex mutex_;
     std::vector<std::string> paths_;       // configured monitor paths
     std::set<std::string> monitor_paths_;  // same as paths_, set for O(logP) lookups
-    std::map<unsigned int, ProcStat> procs_; // keyed by pid
+    std::map<unsigned int, LiveProcStat> procs_; // keyed by pid
     std::map<std::string, DeviceStat> devices_; // keyed by rebuilt event path;
                                                 // seeded with configured paths,
                                                 // never above MAX_DEVICE_ENTRIES

@@ -89,7 +89,7 @@ help:
 clean:
 	@echo "Cleaning up ..."
 	@rm -rf $(OUTPUT_DIR) filetrace filetrace-tui filetrace.o filetrace.skel.h vmlinux.h
-	@rm -f tests/test_postdata tests/test_logger tests/test_exporter tests/test_stats tests/test_tui tests/test_tui_main
+	@rm -f tests/test_postdata tests/test_filetrace tests/test_logger tests/test_exporter tests/test_stats tests/test_tui tests/test_tui_main
  
 vmlinux.h:
 	@echo "Generating kernel type header ..."
@@ -104,24 +104,24 @@ filetrace.skel.h: $(BPF_OBJ)
 	@echo "Generating skeleton header file for BPF object ..."
 	@bpftool gen skeleton $< > $@.tmp && mv $@.tmp $@
 
-# These sources include the generated skeleton, directly or through post.hpp.
-$(OUTPUT_DIR)/filetrace.o $(OUTPUT_DIR)/post.o: filetrace.skel.h
+# Only filetrace.cpp includes the generated eBPF skeleton.
+$(OUTPUT_DIR)/filetrace.o: filetrace.skel.h
 
 $(CXX_OBJS): $(OUTPUT_DIR)/%.o: $(SRC_DIR)/%.cpp | $(OUTPUT_DIR)
 	@echo "Compiling $< to $@ ..."
 	@$(CLANGXX) -c $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -MMD -MP -o $@ $<
 
-# the standalone tui_main.o has its own main() and must not be linked
-# into the daemon; tui.o stays because -t mode embeds the TUI
-filetrace: $(filter-out $(OUTPUT_DIR)/tui_main.o,$(CXX_OBJS))
-	@echo "Linking filetrace.o exporter.o post.o tui.o to filetrace ..."
+# the standalone tui_main.o / tui_runtime.o belong to filetrace-tui and must
+# not be linked into the daemon; tui.o stays because -t mode embeds the TUI
+filetrace: $(filter-out $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui_runtime.o,$(CXX_OBJS))
+	@echo "Linking filetrace ..."
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o $@ $^ $(LDFLAGS) $(TUILDFLAGS)
 
 TUILDFLAGS = -lncurses -ltinfo -lpthread
 
-filetrace-tui: $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o
-	@echo "Linking tui_main.o tui.o stats.o to filetrace-tui ..."
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o $@ $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
+filetrace-tui: $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui_runtime.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o
+	@echo "Linking filetrace-tui ..."
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o $@ $(OUTPUT_DIR)/tui_main.o $(OUTPUT_DIR)/tui_runtime.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
 
 $(OUTPUT_DIR) $(ASAN_DIR) $(DEADCODE_DIR):
 	@mkdir -p $@
@@ -215,6 +215,10 @@ test: all
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_postdata tests/test_postdata.cpp $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_postdata
 
+	@echo "Building and running filetrace runtime unit tests"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_filetrace tests/test_filetrace.cpp $(OUTPUT_DIR)/filetrace_runtime.o $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@./tests/test_filetrace
+
 	@echo "Building and running Logger unit tests"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_logger tests/test_logger.cpp $(OUTPUT_DIR)/logger.o $(LDFLAGS) -pthread
 	@./tests/test_logger
@@ -232,12 +236,12 @@ test: all
 	@./tests/test_tui
 
 	@echo "Building and running filetrace-tui entry unit tests"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_tui_main tests/test_tui_main.cpp $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_tui_main tests/test_tui_main.cpp $(OUTPUT_DIR)/tui_runtime.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_tui_main
 
 ASAN_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(ASAN_DIR)/%.o,$(wildcard $(SRC_DIR)/*.cpp))
 
-$(ASAN_DIR)/filetrace.o $(ASAN_DIR)/post.o: filetrace.skel.h
+$(ASAN_DIR)/filetrace.o: filetrace.skel.h
 
 $(ASAN_DIR)/%.o: $(SRC_DIR)/%.cpp | $(ASAN_DIR)
 	@echo "Compiling (ASan/UBSan) $< to $@ ..."
@@ -254,10 +258,14 @@ test-asan-unit: $(ASAN_DIR)/logger.o $(ASAN_DIR)/stats.o
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_stats tests/test_stats.cpp $(ASAN_DIR)/stats.o -pthread
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_stats
 
-test-asan: filetrace.skel.h test-asan-unit $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/tui_main.o
+test-asan: filetrace.skel.h test-asan-unit $(ASAN_DIR)/filetrace_runtime.o $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/tui_runtime.o $(ASAN_DIR)/tui_main.o
 	@echo "Building and running PostData unit tests (ASan/UBSan)"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_postdata tests/test_postdata.cpp $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_postdata
+
+	@echo "Building and running filetrace runtime unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_filetrace tests/test_filetrace.cpp $(ASAN_DIR)/filetrace_runtime.o $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_filetrace
 
 	@echo "Building and running PrometheusExporter unit tests (ASan/UBSan)"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_exporter tests/test_exporter.cpp $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(LDFLAGS)
@@ -268,7 +276,7 @@ test-asan: filetrace.skel.h test-asan-unit $(ASAN_DIR)/post.o $(ASAN_DIR)/export
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_tui
 
 	@echo "Building and running filetrace-tui entry unit tests (ASan/UBSan)"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_tui_main tests/test_tui_main.cpp $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(ASAN_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_tui_main tests/test_tui_main.cpp $(ASAN_DIR)/tui_runtime.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(ASAN_DIR)/logger.o $(LDFLAGS) $(TUILDFLAGS)
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_tui_main
 
 lint: filetrace.skel.h
@@ -281,7 +289,7 @@ lint: filetrace.skel.h
 
 DEADCODE_OBJS := $(patsubst $(SRC_DIR)/%.cpp,$(DEADCODE_DIR)/%.o,$(wildcard $(SRC_DIR)/*.cpp))
 
-$(DEADCODE_DIR)/filetrace.o $(DEADCODE_DIR)/post.o: filetrace.skel.h
+$(DEADCODE_DIR)/filetrace.o: filetrace.skel.h
 
 $(DEADCODE_DIR)/%.o: $(SRC_DIR)/%.cpp | $(DEADCODE_DIR)
 	@echo "Compiling (deadcode) $< to $@ ..."
@@ -294,11 +302,11 @@ check-deadcode: $(DEADCODE_OBJS)
 	@echo "Checking dead code via --gc-sections ..."
 	@LC_ALL=C $(CLANGXX) -fuse-ld=bfd $(PROJ_CXXFLAGS) $(DEADCODE_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) \
 		-Wl,--gc-sections,--print-gc-sections \
-		-o $(DEADCODE_DIR)/filetrace $(filter-out $(DEADCODE_DIR)/tui_main.o,$(DEADCODE_OBJS)) \
+		-o $(DEADCODE_DIR)/filetrace $(filter-out $(DEADCODE_DIR)/tui_main.o $(DEADCODE_DIR)/tui_runtime.o,$(DEADCODE_OBJS)) \
 		$(LDFLAGS) $(TUILDFLAGS) 2>$(DEADCODE_DIR)/filetrace.gc.log || { cat $(DEADCODE_DIR)/filetrace.gc.log >&2; exit 1; }
 	@LC_ALL=C $(CLANGXX) -fuse-ld=bfd $(PROJ_CXXFLAGS) $(DEADCODE_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) \
 		-Wl,--gc-sections,--print-gc-sections \
-		-o $(DEADCODE_DIR)/filetrace-tui $(DEADCODE_DIR)/tui_main.o $(DEADCODE_DIR)/tui.o $(DEADCODE_DIR)/stats.o $(DEADCODE_DIR)/logger.o \
+		-o $(DEADCODE_DIR)/filetrace-tui $(DEADCODE_DIR)/tui_main.o $(DEADCODE_DIR)/tui_runtime.o $(DEADCODE_DIR)/tui.o $(DEADCODE_DIR)/stats.o $(DEADCODE_DIR)/logger.o \
 		$(LDFLAGS) $(TUILDFLAGS) 2>$(DEADCODE_DIR)/filetrace-tui.gc.log || { cat $(DEADCODE_DIR)/filetrace-tui.gc.log >&2; exit 1; }
 	@awk -v dir="$(DEADCODE_DIR)/" ' \
 		function is_project_dead_sec(sec) { \
@@ -307,7 +315,7 @@ check-deadcode: $(DEADCODE_OBJS)
 			if (sec ~ /^\.data\.(rel\.ro|DW\.ref)\./) return 0; \
 			sym = sec; sub(/^\.(text|data|bss)\./, "", sym); \
 			if (sym ~ /^(_ZNSt|_ZNKSt|_ZSt|_ZN9__gnu_cxx|_ZNK9__gnu_cxx|_ZN8nlohmann|_ZNK8nlohmann|_ZN7httplib|_ZNK7httplib|_ZN10prometheus|_ZNK10prometheus|_ZTI|_ZTS|_ZTV|_ZGV|__clang_call_terminate|_GLOBAL__sub_I_|_ZL[0-9]+__gthread_)/) return 0; \
-			if (sym ~ /^(_ZN6Logger(4info|4warn|5debug|5error)ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPKci|_ZN6Logger9get_levelEv|_ZN18PrometheusExporter11inc_counterERN10prometheus7CounterEd|_ZN18PrometheusExporter9add_gaugeERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE|_ZN18PrometheusExporter13add_histogramERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt6vectorIdSaIdEERKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE|_ZN8PostDataC2Ev|_ZN8PostData22is_http_server_runningEv|_ZN8PostData13WriteCallbackEPvmmS0_)$$/) return 0; \
+			if (sym ~ /^(_ZN6Logger(4info|4warn|5debug|5error)ERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEEPKci|_ZN6Logger9get_levelEv|_ZN18PrometheusExporter11inc_counterERN10prometheus7CounterEd|_ZN18PrometheusExporter9add_gaugeERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE|_ZN18PrometheusExporter13add_histogramERKNSt7__cxx1112basic_stringIcSt11char_traitsIcESaIcEEES7_RKSt6vectorIdSaIdEERKSt3mapIS5_S5_St4lessIS5_ESaISt4pairIS6_S5_EEE|_ZN8PostDataC2Ev|_ZN8PostData22is_http_server_runningEv|_ZN8PostData13WriteCallbackEPvmmS0_|_ZN8PostData14is_valid_eventER5event|_ZN8PostData17convert_to_stringB5cxx11ER5event|_ZN8PostData13update_configERKN8nlohmann.*|_Z18tui_get_active_appv|_Z29filetrace_invalid_event_countv|_Z29filetrace_is_reload_requestedv|_Z30filetrace_set_reload_requestedb)$$/) return 0; \
 			return 1; \
 		} \
 		function is_shared_obj(obj) { \

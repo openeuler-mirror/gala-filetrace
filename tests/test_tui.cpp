@@ -120,7 +120,6 @@ static void test_handle_mouse_blank_row_should_clear_selection()
     app.sample_once();
 
     // Make an active selection first (as if the one row had been clicked).
-    app.selection_active_ = true;
     app.selected_pid_ = 100;
     app.proc_cursor_ = 0;
     app.proc_top_ = 2;
@@ -133,8 +132,7 @@ static void test_handle_mouse_blank_row_should_clear_selection()
     click.y = app.proc_top_ + 1 + 3;
     app.handle_mouse(click);
 
-    assert(!app.selection_active_);
-    assert(app.selected_pid_ == 0);
+    assert(!app.selected_pid_.has_value());
     std::cout << "test_handle_mouse_blank_row_should_clear_selection passed" << std::endl;
 }
 
@@ -249,7 +247,6 @@ static void test_move_proc_cursor_should_track_row_pid_and_clamp()
     // rows are ordered 200, 300, 100 by ops desc
     app.move_proc_cursor(1);
     assert(app.proc_cursor_ == 1);
-    assert(app.selection_active_);
     assert(app.selected_pid_ == app.proc_rows_[1].pid);
 
     app.move_proc_cursor(100);
@@ -265,7 +262,7 @@ static void test_move_proc_cursor_should_track_row_pid_and_clamp()
     empty_app.sample_once();
     empty_app.proc_rows_.clear();
     empty_app.move_proc_cursor(1);
-    assert(!empty_app.selection_active_);
+    assert(!empty_app.selected_pid_.has_value());
     assert(empty_app.proc_cursor_ == 0);
     std::cout << "test_move_proc_cursor_should_track_row_pid_and_clamp passed" << std::endl;
 }
@@ -294,8 +291,8 @@ static void test_sample_once_should_relocate_selection_after_resort()
     }
 
     app.sample_once();
-    assert(app.selection_active_);
-    assert(app.selected_pid_ == 200);
+    assert(app.selected_pid_.has_value());
+    assert(*app.selected_pid_ == 200);
     assert(app.proc_rows_[app.proc_cursor_].pid == 200);
     std::cout << "test_sample_once_should_relocate_selection_after_resort passed" << std::endl;
 }
@@ -784,13 +781,11 @@ static void test_handle_key_quit_and_escape()
     {
         TuiApp app(stats, opts);
         app.sample_once();
-        app.selection_active_ = true;
         app.selected_pid_ = app.proc_rows_[0].pid;
 
         app.handle_key(27);
         assert(app.running_.load());
-        assert(!app.selection_active_);
-        assert(app.selected_pid_ == 0);
+        assert(!app.selected_pid_.has_value());
 
         app.handle_key(27);
         assert(!app.running_.load());
@@ -802,7 +797,7 @@ static void test_handle_key_quit_and_escape()
         app.sample_once();
         app.handle_key('x');
         assert(app.running_.load());
-        assert(app.page_ == Page::Main);
+        assert(std::holds_alternative<MainPage>(app.page_));
         assert(app.focus_ == Focus::Procs);
         assert(app.sort_col_ == SortColumn::Ops);
         assert(app.sort_desc_);
@@ -820,13 +815,13 @@ static void test_handle_key_help_page_and_interception()
 
     // 'h' opens Help page
     app.handle_key('h');
-    assert(app.page_ == Page::Help);
+    assert(std::holds_alternative<HelpPage>(app.page_));
 
     // Other keys are intercepted while on Help page
     int ignored_keys[] = {'Q', '\t', 'j', 'k', KEY_DOWN, KEY_UP, 's', 'S', '/', '\n', KEY_LEFT};
     for (int key : ignored_keys) {
         app.handle_key(key);
-        assert(app.page_ == Page::Help);
+        assert(std::holds_alternative<HelpPage>(app.page_));
         assert(app.running_.load());
         assert(app.focus_ == Focus::Procs);
         assert(app.sort_col_ == SortColumn::Ops);
@@ -838,15 +833,15 @@ static void test_handle_key_help_page_and_interception()
     // Close initial Help page first, then verify 'h', '?', Esc, and 'q'
     // each return to Main without quitting
     app.handle_key('h');
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
     assert(app.running_.load());
 
     int close_keys[] = {'h', '?', 27, 'q'};
     for (int i = 0; i < 4; i++) {
         app.handle_key(i % 2 == 0 ? 'h' : '?');
-        assert(app.page_ == Page::Help);
+        assert(std::holds_alternative<HelpPage>(app.page_));
         app.handle_key(close_keys[i]);
-        assert(app.page_ == Page::Main);
+        assert(std::holds_alternative<MainPage>(app.page_));
         assert(app.running_.load());
     }
 
@@ -880,7 +875,6 @@ static void test_handle_key_proc_navigation_and_paging()
     // Down / j move cursor down and anchor selection to row pid
     app.handle_key(KEY_DOWN);
     assert(app.proc_cursor_ == 1);
-    assert(app.selection_active_);
     assert(app.selected_pid_ == app.proc_rows_[1].pid);
 
     app.handle_key('j');
@@ -908,22 +902,20 @@ static void test_handle_key_proc_navigation_and_paging()
     // End / Home jump to last and first rows and sync selected_pid_
     app.handle_key(KEY_END);
     assert(app.proc_cursor_ == 9);
-    assert(app.selection_active_);
     assert(app.selected_pid_ == app.proc_rows_[9].pid);
 
     app.handle_key(KEY_HOME);
     assert(app.proc_cursor_ == 0);
-    assert(app.selection_active_);
     assert(app.selected_pid_ == app.proc_rows_[0].pid);
 
     // Home / End on empty process list must be safe no-ops
     TuiApp empty_app(stats, opts);
     empty_app.proc_rows_.clear();
     empty_app.handle_key(KEY_HOME);
-    assert(!empty_app.selection_active_);
+    assert(!empty_app.selected_pid_.has_value());
     assert(empty_app.proc_cursor_ == 0);
     empty_app.handle_key(KEY_END);
-    assert(!empty_app.selection_active_);
+    assert(!empty_app.selected_pid_.has_value());
     assert(empty_app.proc_cursor_ == 0);
 
     std::cout << "test_handle_key_proc_navigation_and_paging passed" << std::endl;
@@ -945,7 +937,7 @@ static void test_handle_key_device_navigation_and_paging()
     app.handle_key(KEY_DOWN);
     assert(app.device_scroll_ == 1);
     assert(app.proc_cursor_ == 0);
-    assert(!app.selection_active_);
+    assert(!app.selected_pid_.has_value());
 
     app.handle_key('j');
     assert(app.device_scroll_ == 2);
@@ -1071,7 +1063,7 @@ static void test_handle_key_detail_page_and_interception()
     app.handle_key('\t');
     assert(app.focus_ == Focus::Devices);
     app.handle_key('\n');
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
     app.handle_key('\t');
     assert(app.focus_ == Focus::Procs);
 
@@ -1079,14 +1071,14 @@ static void test_handle_key_detail_page_and_interception()
     app.handle_key('j');
     unsigned int target_pid = app.proc_rows_[1].pid;
     app.handle_key('\n');
-    assert(app.page_ == Page::Detail);
-    assert(app.detail_pid_ == target_pid);
+    assert(std::holds_alternative<DetailPage>(app.page_));
+    assert(std::get<DetailPage>(app.page_).pid == target_pid);
 
     // Other keys are intercepted while on Detail page
     int ignored_keys[] = {'q', 'Q', 'h', '?', '\t', 'j', 'k', 's', 'S', '/', KEY_LEFT};
     for (int key : ignored_keys) {
         app.handle_key(key);
-        assert(app.page_ == Page::Detail);
+        assert(std::holds_alternative<DetailPage>(app.page_));
         assert(app.running_.load());
         assert(app.focus_ == Focus::Procs);
         assert(app.sort_col_ == SortColumn::Ops);
@@ -1096,29 +1088,29 @@ static void test_handle_key_detail_page_and_interception()
 
     // Esc, '\n', '\r', and KEY_ENTER each close Detail back to Main
     app.handle_key(27);
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
     assert(app.running_.load());
 
     app.handle_key('\r');
-    assert(app.page_ == Page::Detail);
+    assert(std::holds_alternative<DetailPage>(app.page_));
     app.handle_key('\n');
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
 
     app.handle_key(KEY_ENTER);
-    assert(app.page_ == Page::Detail);
+    assert(std::holds_alternative<DetailPage>(app.page_));
     app.handle_key('\r');
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
 
     app.handle_key('\n');
-    assert(app.page_ == Page::Detail);
+    assert(std::holds_alternative<DetailPage>(app.page_));
     app.handle_key(KEY_ENTER);
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
 
     // Enter on empty process list does not open Detail
     TuiApp empty_app(stats, opts);
     empty_app.proc_rows_.clear();
     empty_app.handle_key('\n');
-    assert(empty_app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(empty_app.page_));
 
     std::cout << "test_handle_key_detail_page_and_interception passed" << std::endl;
 }
@@ -1140,10 +1132,10 @@ static void test_handle_mouse_header_click_should_switch_and_flip_sort()
     app.usage_[300] = {50.0, 20.0};
 
     // Keep an active selection to verify header clicks do not clear it.
-    app.selection_active_ = true;
     app.selected_pid_ = 200;
 
-    // Clicking active OPS header flips direction to ascending.
+    // Clicking active OPS header flips direction to ascending and relocates
+    // proc_cursor_ to the selected pid so Enter immediately opens pid 200.
     MouseEvent click;
     click.y = app.proc_header_y_;
     click.x = app.col_x_[5];  // OPS
@@ -1152,7 +1144,13 @@ static void test_handle_mouse_header_click_should_switch_and_flip_sort()
     assert(!app.sort_desc_);
     assert(app.proc_rows_[0].pid == 100);
     assert(app.proc_rows_[2].pid == 200);
-    assert(app.selection_active_);
+    assert(app.selected_pid_ == 200);
+    assert(app.proc_cursor_ == 2);
+    app.handle_key('\n');
+    assert(std::holds_alternative<DetailPage>(app.page_));
+    assert(std::get<DetailPage>(app.page_).pid == 200);
+    app.handle_key(27);
+    assert(std::holds_alternative<MainPage>(app.page_));
 
     // Clicking %MEM header switches to Mem descending; right-edge x also hits.
     click.x = app.col_x_[4] + app.col_w_[4] - 1;  // %MEM
@@ -1210,7 +1208,6 @@ static void test_handle_mouse_header_click_should_switch_and_flip_sort()
         app.handle_mouse(click);
         assert(app.sort_col_ == SortColumn::Ops);
         assert(app.sort_desc_);
-        assert(app.selection_active_);
         assert(app.selected_pid_ == 200);
     }
     std::cout << "test_handle_mouse_header_click_should_switch_and_flip_sort passed" << std::endl;
@@ -1229,13 +1226,11 @@ static void test_handle_mouse_row_click_should_select_process()
     click.x = 5;
     click.y = app.proc_top_ + 1 + 0;
     app.handle_mouse(click);
-    assert(app.selection_active_);
     assert(app.proc_cursor_ == 0);
     assert(app.selected_pid_ == 200);
 
     click.y = app.proc_top_ + 1 + 2;
     app.handle_mouse(click);
-    assert(app.selection_active_);
     assert(app.proc_cursor_ == 2);
     assert(app.selected_pid_ == 100);
 
@@ -1244,13 +1239,11 @@ static void test_handle_mouse_row_click_should_select_process()
     app.proc_scroll_ = 1;
     click.y = app.proc_top_ + 1 + 0;
     app.handle_mouse(click);
-    assert(app.selection_active_);
     assert(app.proc_cursor_ == 1);
     assert(app.selected_pid_ == 300);
 
     click.y = app.proc_top_ + 1 + 1;
     app.handle_mouse(click);
-    assert(app.selection_active_);
     assert(app.proc_cursor_ == 2);
     assert(app.selected_pid_ == 100);
     std::cout << "test_handle_mouse_row_click_should_select_process passed" << std::endl;
@@ -1265,22 +1258,18 @@ static void test_handle_mouse_outside_table_should_clear_selection()
     setup_proc_panel_layout(app, 6, 5);  // header at y=6, 4 data rows y=7..10
 
     // Click below the process panel (separator/footer) clears selection.
-    app.selection_active_ = true;
     app.selected_pid_ = 200;
     MouseEvent click;
     click.x = 2;
     click.y = app.proc_top_ + app.proc_height_;  // row == proc_height_ - 1
     app.handle_mouse(click);
-    assert(!app.selection_active_);
-    assert(app.selected_pid_ == 0);
+    assert(!app.selected_pid_.has_value());
 
     // Click above the process header (e.g. device panel) clears selection.
-    app.selection_active_ = true;
     app.selected_pid_ = 300;
     click.y = app.proc_top_ - 1;
     app.handle_mouse(click);
-    assert(!app.selection_active_);
-    assert(app.selected_pid_ == 0);
+    assert(!app.selected_pid_.has_value());
     std::cout << "test_handle_mouse_outside_table_should_clear_selection passed" << std::endl;
 }
 
@@ -1292,12 +1281,11 @@ static void test_handle_mouse_non_main_page_should_ignore_clicks()
     app.sample_once();
     setup_proc_panel_layout(app, 6, 8);
 
-    app.selection_active_ = true;
     app.selected_pid_ = 200;
     app.proc_cursor_ = 0;
 
-    const Page pages[] = {Page::Help, Page::Detail};
-    for (Page p : pages) {
+    const PageState pages[] = {HelpPage{}, DetailPage{200}};
+    for (const PageState &p : pages) {
         app.page_ = p;
         // Header click (%MEM)
         app.handle_mouse(MouseEvent{0, app.col_x_[4], app.proc_header_y_, 0, 0});
@@ -1308,7 +1296,6 @@ static void test_handle_mouse_non_main_page_should_ignore_clicks()
 
         assert(app.sort_col_ == SortColumn::Ops);
         assert(app.sort_desc_);
-        assert(app.selection_active_);
         assert(app.selected_pid_ == 200);
         assert(app.proc_cursor_ == 0);
     }
@@ -1336,7 +1323,6 @@ static void test_move_cursor_should_dispatch_by_focus()
     app.focus_ = Focus::Procs;
     app.move_cursor(1);
     assert(app.proc_cursor_ == 1);
-    assert(app.selection_active_);
     assert(app.selected_pid_ == app.proc_rows_[1].pid);
     assert(app.device_scroll_ == 0);
 
@@ -1347,18 +1333,16 @@ static void test_move_cursor_should_dispatch_by_focus()
 
     // Devices focus: scrolls device list and leaves process selection untouched.
     app.focus_ = Focus::Devices;
-    app.selection_active_ = false;
-    app.selected_pid_ = 0;
+    app.selected_pid_.reset();
     app.move_cursor(1);
     assert(app.device_scroll_ == 1);
     assert(app.proc_cursor_ == 0);
-    assert(!app.selection_active_);
-    assert(app.selected_pid_ == 0);
+    assert(!app.selected_pid_.has_value());
 
     app.move_cursor(-10);
     assert(app.device_scroll_ == 0);
     assert(app.proc_cursor_ == 0);
-    assert(!app.selection_active_);
+    assert(!app.selected_pid_.has_value());
     std::cout << "test_move_cursor_should_dispatch_by_focus passed" << std::endl;
 }
 
@@ -1417,7 +1401,6 @@ static void test_scroll_list_should_clamp_bounds_and_guard_empty()
     app.focus_ = Focus::Procs;
     app.scroll_list(2);
     assert(app.proc_cursor_ == 2);
-    assert(app.selection_active_);
     assert(app.selected_pid_ == app.proc_rows_[2].pid);
 
     app.scroll_list(50);
@@ -1426,10 +1409,9 @@ static void test_scroll_list_should_clamp_bounds_and_guard_empty()
     assert(app.proc_cursor_ == 0);
 
     app.proc_rows_.clear();
-    app.selection_active_ = false;
-    app.selected_pid_ = 0;
+    app.selected_pid_.reset();
     app.scroll_list(1);
-    assert(!app.selection_active_);
+    assert(!app.selected_pid_.has_value());
     assert(app.proc_cursor_ == 0);
     std::cout << "test_scroll_list_should_clamp_bounds_and_guard_empty passed" << std::endl;
 }
@@ -1444,30 +1426,26 @@ static void test_open_detail_should_guard_focus_empty_and_bounds()
     // Non-Procs focus: must not open detail page.
     app.focus_ = Focus::Devices;
     app.open_detail();
-    assert(app.page_ == Page::Main);
-    assert(app.detail_pid_ == 0);
+    assert(std::holds_alternative<MainPage>(app.page_));
 
     // Cursor out of bounds: must not open detail page.
     app.focus_ = Focus::Procs;
     app.proc_cursor_ = (int)app.proc_rows_.size();
     app.open_detail();
-    assert(app.page_ == Page::Main);
-    assert(app.detail_pid_ == 0);
+    assert(std::holds_alternative<MainPage>(app.page_));
 
     // Valid Procs selection: opens detail page for cursor's pid.
     app.proc_cursor_ = 1;
     app.open_detail();
-    assert(app.page_ == Page::Detail);
-    assert(app.detail_pid_ == app.proc_rows_[1].pid);
+    assert(std::holds_alternative<DetailPage>(app.page_));
+    assert(std::get<DetailPage>(app.page_).pid == app.proc_rows_[1].pid);
 
     // Empty process list: must not open detail page.
-    app.page_ = Page::Main;
-    app.detail_pid_ = 0;
+    app.page_ = MainPage{};
     app.proc_cursor_ = 0;
     app.proc_rows_.clear();
     app.open_detail();
-    assert(app.page_ == Page::Main);
-    assert(app.detail_pid_ == 0);
+    assert(std::holds_alternative<MainPage>(app.page_));
     std::cout << "test_open_detail_should_guard_focus_empty_and_bounds passed" << std::endl;
 }
 
@@ -1478,36 +1456,58 @@ static void test_escape_should_navigate_back_clear_selection_or_quit()
     TuiApp app(stats, opts);
     app.sample_once();
 
-    app.selection_active_ = true;
     app.selected_pid_ = 200;
 
     // Help -> Main without clearing selection or quitting.
-    app.page_ = Page::Help;
+    app.page_ = HelpPage{};
     app.escape();
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
     assert(app.running_.load());
-    assert(app.selection_active_);
     assert(app.selected_pid_ == 200);
 
     // Detail -> Main without clearing selection or quitting.
-    app.page_ = Page::Detail;
+    app.page_ = DetailPage{200};
     app.escape();
-    assert(app.page_ == Page::Main);
+    assert(std::holds_alternative<MainPage>(app.page_));
     assert(app.running_.load());
-    assert(app.selection_active_);
     assert(app.selected_pid_ == 200);
 
     // Main with active selection -> clears selection, keeps running.
     app.escape();
-    assert(app.page_ == Page::Main);
-    assert(!app.selection_active_);
-    assert(app.selected_pid_ == 0);
+    assert(std::holds_alternative<MainPage>(app.page_));
+    assert(!app.selected_pid_.has_value());
     assert(app.running_.load());
 
     // Main without selection -> quits.
     app.escape();
     assert(!app.running_.load());
     std::cout << "test_escape_should_navigate_back_clear_selection_or_quit passed" << std::endl;
+}
+
+static void test_sample_proc_usage_instances_do_not_share_state()
+{
+    TraceStats stats({"/etc/hosts"});
+    event ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.pid = static_cast<unsigned int>(getpid());
+    ev.flag = SYS_write;
+    event_set_raw_path(&ev, false, "/etc/hosts");
+    stats.on_event(ev, "/etc/hosts");
+
+    TuiOptions opts;
+    TuiApp app1(stats, opts);
+    app1.sample_once();
+    assert(!app1.cur_usage_samples_.empty());
+
+    // A fresh TuiApp instance must start with empty sample maps rather than
+    // inheriting app1's previous/current CPU sample cache.
+    TuiApp app2(stats, opts);
+    assert(app2.prev_usage_samples_.empty());
+    assert(app2.cur_usage_samples_.empty());
+    app2.sample_once();
+    assert(app2.prev_usage_samples_.empty());
+    assert(app2.cur_usage_samples_.count(ev.pid) == 1);
+    std::cout << "test_sample_proc_usage_instances_do_not_share_state passed" << std::endl;
 }
 
 int main()
@@ -1550,6 +1550,7 @@ int main()
     test_scroll_list_should_clamp_bounds_and_guard_empty();
     test_open_detail_should_guard_focus_empty_and_bounds();
     test_escape_should_navigate_back_clear_selection_or_quit();
+    test_sample_proc_usage_instances_do_not_share_state();
     std::cout << "All TuiApp unit tests passed" << std::endl;
     return 0;
 }
