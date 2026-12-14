@@ -142,6 +142,22 @@ inline std::string event_old_path(const struct event *e)
     return e ? decode_event_path(e, &e->old_path) : std::string();
 }
 
+inline std::string normalize_monitor_path(const std::string &path)
+{
+    std::string result;
+    result.reserve(path.size());
+    for (char c : path) {
+        if (c == '/' && !result.empty() && result.back() == '/') {
+            continue;
+        }
+        result.push_back(c);
+    }
+    while (result.size() > 1 && result.back() == '/') {
+        result.pop_back();
+    }
+    return result;
+}
+
 inline std::string event_path_basename(const std::string &path)
 {
     if (path.empty()) {

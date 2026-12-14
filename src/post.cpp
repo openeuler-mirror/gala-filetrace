@@ -1,11 +1,31 @@
-#include  "post.hpp"
+#include "post.hpp"
 #include "event_path.hpp"
+#include "exporter.hpp"
 #include "logger.hpp"
+
 #include <algorithm>
+#include <cerrno>
+#include <cstdlib>
 #include <cstring>
+#include <fcntl.h>
+#include <fstream>
+#include <grp.h>
+#include <iostream>
+#include <pwd.h>
+#include <regex>
 #include <set>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <unordered_set>
+#include <utmp.h>
+#include <utmpx.h>
+
+#include <curl/curl.h>
+#include <httplib.h>
+
+extern "C" {
+#include <bpf/bpf.h>
+}
 
 namespace {
 
@@ -47,10 +67,6 @@ bool is_reloadable_key(const std::string &key)
 }
 
 } // namespace
-
-// Defined near update_config(); declared here so load_config() can apply the
-// same trailing-slash normalization to paths read from the config file.
-static std::string normalize_monitor_path(const std::string &path);
 
 
 // Replace invalid UTF-8 sequences with the Unicode replacement character (U+FFFD)
@@ -106,13 +122,14 @@ std::string PostData::sanitize_utf8(const std::string &s) {
     return out;
 }
 
-PostData::PostData(filetrace_bpf *skel, const std::string& configFile, bool verbose, const std::string& monitor_file_path)
+PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verbose, const std::string& monitor_file_path)
     :  config_json(configFile),
         verbose(verbose),
         monitor_file_path(monitor_file_path),
         max_dir_level(4),
         exporter_ptr(nullptr),
         publish(false),
+        exec_map_fd(exec_map_fd_arg),
         max_publish_queue_size(10000)
 {
     std::cout << "Initializing PostData!" << std::endl;
@@ -134,11 +151,6 @@ PostData::PostData(filetrace_bpf *skel, const std::string& configFile, bool verb
     } catch (const std::exception &e) {
         std::cerr << "Failed to initialize logger: " << e.what() << std::endl;
     }
-    if(skel == nullptr) {
-        throw std::runtime_error("eBPF skeleton is null!");
-    }
-    this->skel = skel;
-    this->exec_map_fd = bpf_map__fd(skel->maps.exec_map);
     if (exec_map_fd < 0) {
         throw std::runtime_error("Failed to get exec_map fd!");
     }
@@ -193,9 +205,8 @@ PostData::PostData()
       exporter_ptr(nullptr),
       publish(false),
       exec_map_fd(-1),
-      max_publish_queue_size(10000),
-      skel(nullptr),
-      log_size(0)
+      log_size(0),
+      max_publish_queue_size(10000)
 {
     // Intentionally empty: test code can set fields directly.
 }
@@ -237,7 +248,6 @@ PostData::~PostData()
         curl_global_cleanup();
         curl_global_inited = false;
     }
-    this->skel = nullptr;
     this->exec_map_fd = -1;
     delete this->exporter_ptr;
     return;
@@ -422,8 +432,9 @@ int PostData::reload_config(const std::string &configFile)
     std::string active_log_level;
     {
         // Serialize disk read + apply with update_config()'s mutate + write-back
-        // so a concurrent HTTP update cannot be overwritten by a stale read.
-        std::lock_guard<std::mutex> lk(config_mutex);
+        // so a concurrent HTTP update cannot be overwritten by a stale read,
+        // without holding config_mutex during blocking file I/O.
+        std::lock_guard<std::mutex> io_lk(config_io_mutex);
 
         std::ifstream file(configFile);
         if (!file.is_open()) {
@@ -516,15 +527,17 @@ int PostData::reload_config(const std::string &configFile)
         }
 
         new_cfg["config_list"] = parsed.conf_list;
-        conf_list = std::move(parsed.conf_list);
-        skip_processes = std::move(parsed.skip_processes);
-        log_level = std::move(parsed.log_level);
-        config_json_obj = std::move(new_cfg);
-        Logger::set_level(log_level);
-
-        conf_count = conf_list.size();
-        skip_count = skip_processes.size();
-        active_log_level = log_level;
+        {
+            std::lock_guard<std::mutex> lk(config_mutex);
+            conf_list = std::move(parsed.conf_list);
+            skip_processes = std::move(parsed.skip_processes);
+            log_level = std::move(parsed.log_level);
+            config_json_obj = std::move(new_cfg);
+            conf_count = conf_list.size();
+            skip_count = skip_processes.size();
+            active_log_level = log_level;
+        }
+        Logger::set_level(active_log_level);
     }
 
     if (!changed_non_reloadable.empty()) {
@@ -547,7 +560,8 @@ int PostData::reload_config(const std::string &configFile)
 
 int PostData::process_event(struct event e)
 {
-    if (!is_valid_event(e)) {
+    EventMatch match = evaluate_event(e);
+    if (!match.valid) {
         return 0;
     }
     #ifdef GALA_DEBUG
@@ -561,18 +575,18 @@ int PostData::process_event(struct event e)
         return 0;
     }
 
-    int result = send(e);
+    int result = send(e, match.reported_path, match.old_path);
     // Cache accepted events even when publishing fails or is disabled.
     cache_event(&e);
     return result;
 }
 
-int PostData::send(struct event e)
+int PostData::send(struct event e, const std::string &reported_path,
+                   const std::string &old_path)
 {
     LOG_DEBUG("Send event to Aops.");
-    std::string reported_file = get_reported_path(&e);
-    exporter_ptr->set_metrics(e, reported_file);
-    std::string data = convert_to_string(e);
+    exporter_ptr->set_metrics(e, reported_path);
+    std::string data = convert_to_string_with_paths(e, &reported_path, &old_path);
     if (data.empty()) {
         LOG_ERROR("Failed to convert event to JSON string.");
         return 1;
@@ -873,7 +887,7 @@ void PostData::generate_proc_trace(unsigned int &pid, json &json_data,
     // sanitize invalid UTF-8 bytes 
     pinfo_cmd = sanitize_utf8(pinfo_cmd);
     add_ptrace(json_data, std::move(pinfo_cmd), proc_id);
-        proc_id = pinfo->pid;
+        proc_id = pinfo->ppid;
         if (check_generation) {
             expected_start = pinfo->parent_start_time;
             if (expected_start == 0) {
@@ -885,7 +899,14 @@ void PostData::generate_proc_trace(unsigned int &pid, json &json_data,
     return;
 }
 
-std::string PostData::convert_to_string(struct event &e) 
+std::string PostData::convert_to_string(struct event &e)
+{
+    return convert_to_string_with_paths(e, nullptr, nullptr);
+}
+
+std::string PostData::convert_to_string_with_paths(struct event &e,
+                                                   const std::string *reported_path,
+                                                   const std::string *old_path)
 {
     json json_data;
     std::string username = get_username_by_uid(e.uid);
@@ -903,23 +924,20 @@ std::string PostData::convert_to_string(struct event &e)
     // common sentinel and is always one past the last valid entry.
     json_data["syscall"] = (e.flag >= 0 && e.flag < SYS_NR_MAX)
                                ? nr_map[e.flag] : "unknown";
-    // SYS_write, SYS_unlinkat, SYS_copy_file_range and the rename family are
-    // matched against the rebuilt full path (see is_valid_event), so report
-    // the same string that was matched - a relative unlinkat pathname would
-    // otherwise be published as e.g. "hosts" while it was matched as
-    // "/etc/hosts". For renames also expose the source path: a "mv away" event
-    // reports the removed file under "file" while still recording where it
-    // came from.
     // Field names below come from the kernel (BPF bpf_probe_read_str on dentry
-    // names and task->comm). Linux filenames and commands may contain arbitrary
-    // non-NUL bytes, so every such string must be sanitized before it reaches
-    // json::dump() - otherwise a single invalid sequence throws type_error.316
-    // out of the ring-buffer callback and terminates the daemon. sanitize_utf8()
-    // is idempotent on already-valid text, so re-sanitizing is harmless.
+    // names and task->comm). Sanitize before json::dump() so arbitrary non-UTF8
+    // bytes never throw out of the ring-buffer callback.
     if (e.flag == SYS_rename || e.flag == SYS_renameat || e.flag == SYS_renameat2) {
-        std::string oldpath;
-        json_data["file"] = sanitize_utf8(get_reported_path(&e, &oldpath));
-        json_data["old_file"] = sanitize_utf8(oldpath);
+        if (reported_path != nullptr && old_path != nullptr) {
+            json_data["file"] = sanitize_utf8(*reported_path);
+            json_data["old_file"] = sanitize_utf8(*old_path);
+        } else {
+            std::string oldpath;
+            json_data["file"] = sanitize_utf8(get_reported_path(&e, &oldpath));
+            json_data["old_file"] = sanitize_utf8(oldpath);
+        }
+    } else if (reported_path != nullptr) {
+        json_data["file"] = sanitize_utf8(*reported_path);
     } else {
         json_data["file"] = sanitize_utf8(get_full_path(&e));
     }
@@ -939,34 +957,41 @@ std::string PostData::convert_to_string(struct event &e)
         return std::string();
     }
 }
-bool PostData::compare_config_file(const std::vector<std::string> &v, const std::string &config) 
+bool PostData::compare_config_file_locked(const std::vector<std::string> &v,
+                                          const std::string &config) const
 {
-    // An empty path can never be a monitored file. Check this before the
-    // verbose monitor_file_path shortcut below: with no -f target that
-    // shortcut would otherwise match an empty path against the empty
-    // monitor_file_path and report a rename with an empty source as valid.
     if (config.empty()) {
         return false;
     }
+    const std::string key = normalize_monitor_path(config);
 
     if (verbose) {
         LOG_DEBUG("Comparing config file: " + config + " with " + monitor_file_path);
-        if (monitor_file_path == config) {
+        if (!monitor_file_path.empty() &&
+            normalize_monitor_path(monitor_file_path) == key) {
             return true;
-        } 
+        }
     }
 
-    std::lock_guard<std::mutex> lk(config_mutex);
     if (v.empty()) {
-        return false; 
+        return false;
     }
 
-    for (const auto& item : v) {
-        if (item == config) {
+    for (const auto &item : v) {
+        if (item == key) {
             return true;
         }
     }
     return false;
+}
+
+bool PostData::compare_config_file(const std::vector<std::string> &v, const std::string &config)
+{
+    if (config.empty()) {
+        return false;
+    }
+    std::lock_guard<std::mutex> lk(config_mutex);
+    return compare_config_file_locked(v, config);
 }
 
 bool PostData::match_process_name(const std::vector<std::string> &skip_processes, const std::string &cmd)
@@ -1001,59 +1026,68 @@ bool PostData::is_valid_filename(const std::string &filename)
     }
     return true;
 }
-bool PostData::is_valid_event(struct event &e) 
+PostData::EventMatch PostData::evaluate_event(const struct event &e)
 {
-   std::string fullpath = "";
+    EventMatch match;
     if (e.pid == 0) {
-        return false; 
+        return match;
     }
     std::string cmd(e.cmd, strnlen(e.cmd, sizeof(e.cmd)));
-    {
-        std::lock_guard<std::mutex> lk(config_mutex);
-        if (match_process_name(skip_processes, cmd)) {
-            return false;
-        }
-    }
+    std::string fullpath;
+    std::string oldpath;
     switch (e.flag) {
         case SYS_unlinkat:
         case SYS_copy_file_range:
         case SYS_write:
             fullpath = get_full_path(&e);
-            if (!is_valid_filename(event_path_basename(fullpath))) {
-                return false;
-            }
-            if (!compare_config_file(conf_list, fullpath)) {
-                return false;
+            if (!is_valid_filename(event_path_basename(normalize_monitor_path(fullpath)))) {
+                return match;
             }
             break;
         case SYS_rename:
         case SYS_renameat:
-        case SYS_renameat2: {
-            // Either side of the rename may be the monitored file: moving a
-            // monitored file away must be reported too, not only overwrites.
-            // Each side is decoded independently; only sides with EVENT_PATH_OK
-            // yield a non-empty path.
-            std::string oldpath = get_old_full_path(&e);
-            std::string newpath = get_full_path(&e);
-            if (!compare_config_file(conf_list, newpath) &&
-                !compare_config_file(conf_list, oldpath)) {
-                return false;
-            }
+        case SYS_renameat2:
+            oldpath = get_old_full_path(&e);
+            fullpath = get_full_path(&e);
             break;
-        }
         case SYS_truncate:
         case SYS_chmod:
         case SYS_chown:
-            // Allow explicitly monitored dotfiles/dotdirs (e.g. .env, .ssh).
             fullpath = get_full_path(&e);
-            if (fullpath.empty() || !compare_config_file(conf_list, fullpath)) {
-                return false;
+            if (fullpath.empty()) {
+                return match;
             }
             break;
         default:
-            return false;
+            return match;
     }
-    return true; 
+
+    std::lock_guard<std::mutex> lk(config_mutex);
+    if (match_process_name(skip_processes, cmd)) {
+        return match;
+    }
+    if (e.flag == SYS_rename || e.flag == SYS_renameat || e.flag == SYS_renameat2) {
+        const bool new_monitored = compare_config_file_locked(conf_list, fullpath);
+        const bool old_monitored = new_monitored ? false : compare_config_file_locked(conf_list, oldpath);
+        if (!new_monitored && !old_monitored) {
+            return match;
+        }
+        match.valid = true;
+        match.reported_path = new_monitored ? fullpath : oldpath;
+        match.old_path = oldpath;
+        return match;
+    }
+    if (!compare_config_file_locked(conf_list, fullpath)) {
+        return match;
+    }
+    match.valid = true;
+    match.reported_path = fullpath;
+    return match;
+}
+
+bool PostData::is_valid_event(struct event &e)
+{
+    return evaluate_event(e).valid;
 }
 
 int  PostData::get_procinfo_by_pid_from_map(struct pinfo_t *pinfo , unsigned int &pid)
@@ -1164,7 +1198,7 @@ int PostData::get_procinfo_by_pid_from_system(struct pinfo_t *pinfo ,unsigned in
     }
     // pid, comm, ppid
     try {
-        pinfo->pid = std::stoul(fields[3]);
+        pinfo->ppid = std::stoul(fields[3]);
     } catch (const std::exception &ex) {
         LOG_ERROR("Failed to parse ppid from " + std::string(proc_path) + ": " + ex.what());
         return -1;
@@ -1176,9 +1210,9 @@ int PostData::get_procinfo_by_pid_from_system(struct pinfo_t *pinfo ,unsigned in
     pinfo->parent_start_time = 0;
     // Only needed to validate the next level; skip the extra /proc read when
     // generation checking is already disabled (expected_start_time == 0).
-    if (expected_start_time != 0 && pinfo->pid > 1) {
+    if (expected_start_time != 0 && pinfo->ppid > 1) {
         char parent_path[1024];
-        snprintf(parent_path, sizeof(parent_path), "/proc/%u/stat", pinfo->pid);
+        snprintf(parent_path, sizeof(parent_path), "/proc/%u/stat", pinfo->ppid);
         std::ifstream parent_file(parent_path);
         std::string parent_line;
         if (parent_file.is_open() && std::getline(parent_file, parent_line)) {
@@ -1285,117 +1319,193 @@ std::string PostData::get_loginip_by_username(const std::string& username)
     endutxent();
     return clientip;
 }
-// Event-side paths are rebuilt as absolute paths without a trailing slash, so
-// a configured path with a trailing slash would be persisted yet never match.
-// Normalize it (keeping root "/") before validation, de-duplication and store.
-static std::string normalize_monitor_path(const std::string &path)
+PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::string *err_msg)
 {
-    // Collapse runs of '/' as well as trailing ones. get_dir_level() counts
-    // '/' characters, so "/etc//hosts" used to be scored one directory deeper
-    // than "/etc/hosts" and could be rejected by the max_dir_level check even
-    // though both name the same file. Keep the leading '/' (and root "/").
-    std::string result;
-    result.reserve(path.size());
-    for (char c : path) {
-        if (c == '/' && !result.empty() && result.back() == '/') {
-            continue;
+    LOG_INFO("Updating configuration with JSON: " + j.dump());
+    if (!j.is_object() || !j.contains("conf") || !j["conf"].is_string() ||
+        !j.contains("action") || !j["action"].is_string()) {
+        LOG_ERROR("JSON must contain string fields 'conf' and 'action'.");
+        if (err_msg != nullptr) {
+            *err_msg = "JSON must contain string fields 'conf' and 'action'";
         }
-        result.push_back(c);
+        return ConfigUpdateStatus::InvalidInput;
     }
-    while (result.size() > 1 && result.back() == '/') {
-        result.pop_back();
+
+    const std::string action = j["action"].get<std::string>();
+    if (action != "add" && action != "remove") {
+        LOG_ERROR("Unknown action: " + action);
+        if (err_msg != nullptr) {
+            *err_msg = "'action' must be 'add' or 'remove'";
+        }
+        return ConfigUpdateStatus::InvalidInput;
     }
-    return result;
+
+    const std::string conf = normalize_monitor_path(j["conf"].get<std::string>());
+    // Enforce the same normalized path rules as load_config() so unusable
+    // entries never enter conf_list.
+    if (!is_valid_monitor_path(conf)) {
+        LOG_ERROR("Invalid monitor path in config update: " + conf);
+        if (err_msg != nullptr) {
+            *err_msg = "Invalid monitor path";
+        }
+        return ConfigUpdateStatus::InvalidInput;
+    }
+
+    // Serialize config mutations and disk persistence with reload_config()
+    // while keeping config_mutex free during blocking file I/O (mkstemp,
+    // write, fsync, rename) so the ring-buffer consumer is never stalled.
+    std::lock_guard<std::mutex> io_lk(config_io_mutex);
+
+    std::vector<std::string> candidate;
+    json candidate_json;
+    {
+        std::lock_guard<std::mutex> lk(config_mutex);
+        candidate = conf_list;
+        candidate_json = config_json_obj;
+    }
+    if (action == "add") {
+        // Keep conf_list a set, but still persist below so a retried add can
+        // repair a config file left stale by an earlier failed write.
+        if (std::find(candidate.begin(), candidate.end(), conf) != candidate.end()) {
+            LOG_WARN("Monitor path already configured, ignoring: " + conf);
+        } else {
+            candidate.push_back(conf);
+        }
+    } else {
+        candidate.erase(std::remove(candidate.begin(), candidate.end(), conf), candidate.end());
+        if (candidate.empty()) {
+            LOG_ERROR("Refusing to remove last monitored path: " + conf);
+            if (err_msg != nullptr) {
+                *err_msg = "Cannot remove the last monitored path";
+            }
+            return ConfigUpdateStatus::InvalidInput;
+        }
+    }
+
+    if (action == "add" && candidate_json.is_object()) {
+        int disk_limit = 4;
+        if (candidate_json.contains("max_dir_level") &&
+            candidate_json["max_dir_level"].is_number()) {
+            disk_limit = candidate_json["max_dir_level"].get<int>();
+        }
+        if (disk_limit <= 0) {
+            disk_limit = 4;
+        }
+        const int level = get_dir_level(conf);
+        if (level < 0 || level > disk_limit) {
+            LOG_ERROR("Path exceeds persisted max_dir_level (" +
+                      std::to_string(disk_limit) + "): " + conf);
+            if (err_msg != nullptr) {
+                *err_msg = "Monitor path exceeds persisted max_dir_level";
+            }
+            return ConfigUpdateStatus::InvalidInput;
+        }
+    }
+    candidate_json["config_list"] = candidate;
+    const std::string serialized = candidate_json.dump(4) + "\n";
+
+    struct stat orig_st{};
+    const bool has_orig_stat = (stat(config_json.c_str(), &orig_st) == 0);
+
+    std::string tmp_tmpl = config_json + ".tmp.XXXXXX";
+    std::vector<char> tmpl_buf(tmp_tmpl.begin(), tmp_tmpl.end());
+    tmpl_buf.push_back('\0');
+    const int fd = mkstemp(tmpl_buf.data());
+    if (fd < 0) {
+        LOG_ERROR("Could not create temporary config file for: " + config_json);
+        return ConfigUpdateStatus::PersistenceError;
+    }
+    const std::string tmp_path(tmpl_buf.data());
+    if (has_orig_stat) {
+        if (fchmod(fd, orig_st.st_mode & 07777) != 0) {
+            LOG_ERROR("Failed to preserve config file permissions on: " + tmp_path);
+            close(fd);
+            unlink(tmp_path.c_str());
+            return ConfigUpdateStatus::PersistenceError;
+        }
+        if (fchown(fd, orig_st.st_uid, orig_st.st_gid) != 0) {
+            LOG_DEBUG("Could not preserve config file ownership on: " + tmp_path);
+        }
+    }
+    size_t total_written = 0;
+    bool write_ok = true;
+    while (total_written < serialized.size()) {
+        ssize_t n = write(fd, serialized.data() + total_written,
+                          serialized.size() - total_written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            write_ok = false;
+            break;
+        }
+        total_written += static_cast<size_t>(n);
+    }
+    bool sync_ok = true;
+    if (write_ok) {
+        while (fsync(fd) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            sync_ok = false;
+            break;
+        }
+    }
+    const bool close_ok = (close(fd) == 0);
+    if (!write_ok || !sync_ok || !close_ok) {
+        LOG_ERROR("Failed to write or sync config file: " + tmp_path);
+        unlink(tmp_path.c_str());
+        return ConfigUpdateStatus::PersistenceError;
+    }
+    if (std::rename(tmp_path.c_str(), config_json.c_str()) != 0) {
+        LOG_ERROR("Failed to rename " + tmp_path + " to " + config_json);
+        unlink(tmp_path.c_str());
+        return ConfigUpdateStatus::PersistenceError;
+    }
+    const auto slash_pos = config_json.find_last_of('/');
+    const std::string parent_dir = (slash_pos == std::string::npos)
+                                       ? std::string(".")
+                                       : (slash_pos == 0 ? std::string("/")
+                                                         : config_json.substr(0, slash_pos));
+    const int dir_fd = open(parent_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dir_fd >= 0) {
+        while (fsync(dir_fd) != 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            LOG_WARN("Failed to fsync config directory: " + parent_dir);
+            break;
+        }
+        close(dir_fd);
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(config_mutex);
+        conf_list = std::move(candidate);
+        config_json_obj = std::move(candidate_json);
+    }
+    LOG_INFO("Configuration updated successfully.");
+    return ConfigUpdateStatus::Ok;
 }
 
 int PostData::update_config(const json &j)
 {
-    LOG_INFO("Updating configuration with JSON: " + j.dump());
-    std::lock_guard<std::mutex> lk(config_mutex);
-    if (!j.is_object() || !j.contains("conf") || !j["conf"].is_string() ||
-        !j.contains("action") || !j["action"].is_string()) {
-        LOG_ERROR("JSON must contain string fields 'conf' and 'action'.");
-        return -1;
-    }
-
-    const std::string conf = normalize_monitor_path(j["conf"].get<std::string>());
-    const std::string action = j["action"].get<std::string>();
-    // The runtime API must enforce the same path rules as load_config():
-    // otherwise a relative path, an empty string or a path deeper than the
-    // configured limit enters conf_list and can never be matched by any
-    // event (all rebuilt event paths are absolute). Reject it here instead
-    // of silently persisting an unusable entry. is_valid_monitor_path() is the
-    // single shared rule used by load_config and the HTTP handler as well.
-    if (!is_valid_monitor_path(conf)) {
-        LOG_ERROR("Invalid monitor path in config update: " + conf);
-        return -1;
-    }
-    if (action == "add") {
-        // Adding the same path twice only duplicates a devices_/match entry
-        // in consumers and wastes a config_list slot; keep the list a set.
-        // Do NOT return early here: the write-back below must still run so a
-        // retried request can repair a config file left stale by a failed
-        // write/rename, and so a duplicate add keeps the file in sync.
-        if (std::find(conf_list.begin(), conf_list.end(), conf) != conf_list.end()) {
-            LOG_WARN("Monitor path already configured, ignoring: " + conf);
-        } else {
-            conf_list.push_back(conf);
-        }
-    } else if (action == "remove") {
-        conf_list.erase(std::remove(conf_list.begin(), conf_list.end(), conf), conf_list.end());
-    } else {
-        LOG_ERROR("Unknown action: " + action);
-        return -1;
-    }
-    // Keep the parsed config object in sync and persist the WHOLE object.
-    config_json_obj["config_list"] = conf_list;
-    const std::string tmp_path = config_json + ".tmp";
-    {
-        std::ofstream file(tmp_path, std::ios::trunc);
-        if (!file.is_open()) {
-            LOG_ERROR("Could not open config file for writing: " + tmp_path);
-            return -1;
-        }
-        file << config_json_obj.dump(4) << "\n";
-        file.close();
-    }
-    if (std::rename(tmp_path.c_str(), config_json.c_str()) != 0) {
-        LOG_ERROR("Failed to rename " + tmp_path + " to " + config_json);
-        return -1;
-    }
-    LOG_INFO("Configuration updated successfully.");
-    return 0;
+    return update_config_impl(j) == ConfigUpdateStatus::Ok ? 0 : -1;
 }
 
 void PostData::handle_update_config_request(const std::string &body, httplib::Response &res)
 {
     try {
         const json j = json::parse(body);
-        if (!j.is_object() || !j.contains("conf") || !j["conf"].is_string() ||
-            !j.contains("action") || !j["action"].is_string()) {
+        std::string err_msg;
+        const ConfigUpdateStatus status = update_config_impl(j, &err_msg);
+        if (status == ConfigUpdateStatus::InvalidInput) {
             res.status = 400;
-            res.set_content("JSON must contain string fields 'conf' and 'action'", "text/plain");
+            res.set_content(err_msg.empty() ? "Invalid configuration update" : err_msg,
+                            "text/plain");
             return;
         }
-
-        const std::string action = j["action"].get<std::string>();
-        if (action != "add" && action != "remove") {
-            res.status = 400;
-            res.set_content("'action' must be 'add' or 'remove'", "text/plain");
-            return;
-        }
-
-        // A malformed monitor path is a client error, not a server failure.
-        // Validate it here so it maps to 400 instead of the 500 that update_config
-        // returns for genuine persistence failures. Use the same helper as
-        // update_config/load_config, calling get_dir_level() only once.
-        if (!is_valid_monitor_path(j["conf"].get<std::string>())) {
-            res.status = 400;
-            res.set_content("Invalid monitor path", "text/plain");
-            return;
-        }
-
-        if (update_config(j) != 0) {
+        if (status == ConfigUpdateStatus::PersistenceError) {
             res.status = 500;
             res.set_content("Failed to update configuration", "text/plain");
             return;
@@ -1411,28 +1521,41 @@ void PostData::handle_update_config_request(const std::string &body, httplib::Re
 
 void PostData::stop_http_server()
 {
-    std::unique_lock<std::mutex> lk(http_server_mutex);
-    http_server_stop_requested.store(true);
-    while (http_server != nullptr && !http_server_stopped) {
-        if (http_server->is_running()) {
-            // cpp-httplib keeps is_running() true until listen() unwinds, while
-            // stop() immediately clears svr_sock_ and asserts it is still valid
-            // on entry; calling stop() at most once per server instance avoids
-            // aborting on a second call.
-            http_server->stop();
-            http_server_stopped = true;
+    std::unique_lock<std::mutex> lk(http_server_mutex_);
+    switch (http_state_) {
+        case HttpServerState::Idle:
+            http_state_ = HttpServerState::Stopping;
+            http_server_cv_.notify_all();
             return;
-        }
-        lk.unlock();
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        lk.lock();
+        case HttpServerState::Starting:
+            http_state_ = HttpServerState::Stopping;
+            http_server_cv_.notify_all();
+            http_server_cv_.wait(lk, [this] {
+                return http_state_ == HttpServerState::Stopped;
+            });
+            return;
+        case HttpServerState::Running:
+            // Transition out of Running before calling stop() so concurrent
+            // callers observe Stopping and never invoke httplib::Server::stop()
+            // a second time (cpp-httplib asserts svr_sock_ != INVALID_SOCKET).
+            http_state_ = HttpServerState::Stopping;
+            if (http_server_ != nullptr && http_server_->is_running()) {
+                http_server_->stop();
+            }
+            http_server_cv_.notify_all();
+            return;
+        case HttpServerState::Stopping:
+        case HttpServerState::Stopped:
+            return;
     }
 }
 
 bool PostData::is_http_server_running()
 {
-    std::lock_guard<std::mutex> lk(http_server_mutex);
-    return http_server != nullptr && http_server->is_running();
+    std::lock_guard<std::mutex> lk(http_server_mutex_);
+    return http_state_ == HttpServerState::Running &&
+           http_server_ != nullptr &&
+           http_server_->is_running();
 }
 
 void PostData::start_http_server()
@@ -1485,29 +1608,70 @@ void PostData::start_http_server()
             res.set_content(response.dump(2), "application/json");
         });
     }
-    // Construct the guard before publishing the pointer so it always runs
-    // once the server can be observed by stop_http_server().
-    struct HttpServerGuard {
-        std::mutex &mtx;
-        httplib::Server *&ptr;
-        bool &stopped;
-        ~HttpServerGuard() {
-            std::lock_guard<std::mutex> lk(mtx);
-            ptr = nullptr;
-            stopped = false;
-        }
-    } guard{http_server_mutex, http_server, http_server_stopped};
-
-    LOG_INFO("Starting HTTP server at " + server + ":" + std::to_string(port));
+    // Acquire Idle -> Starting ownership before arming HttpServerGuard so a
+    // rejected/duplicate start_http_server() call never clears an active
+    // server's pointer or state.
     {
-        std::lock_guard<std::mutex> lk(http_server_mutex);
-        if (http_server_stop_requested.load()) {
+        std::lock_guard<std::mutex> lk(http_server_mutex_);
+        if (http_state_ != HttpServerState::Idle) {
+            if (http_state_ == HttpServerState::Stopping && http_server_ == nullptr) {
+                http_state_ = HttpServerState::Stopped;
+                http_server_cv_.notify_all();
+            }
             return;
         }
-        http_server = &svr;
-        http_server_stopped = false;
+        http_state_ = HttpServerState::Starting;
+        http_server_ = &svr;
     }
-    svr.listen(this->server.c_str(), this->port);
+    http_server_cv_.notify_all();
+
+    struct HttpServerGuard {
+        std::mutex &mtx;
+        std::condition_variable &cv;
+        httplib::Server *&ptr;
+        HttpServerState &state;
+        ~HttpServerGuard() {
+            {
+                std::lock_guard<std::mutex> lk(mtx);
+                ptr = nullptr;
+                if (state == HttpServerState::Stopping) {
+                    state = HttpServerState::Stopped;
+                } else {
+                    // Exited without an explicit stop request (e.g. bind_to_port
+                    // failed): return to Idle so this instance can retry.
+                    state = HttpServerState::Idle;
+                }
+            }
+            cv.notify_all();
+        }
+    } guard{http_server_mutex_, http_server_cv_, http_server_, http_state_};
+
+    // cpp-httplib sets is_running_ = true inside listen_after_bind() right
+    // before invoking new_task_queue(), and Server::stop() only closes
+    // svr_sock_ when is_running_ is true. Publish Running (or consume a
+    // Stopping request that arrived during bind) at this exact ready point so
+    // stop() is never lost and bound sockets are never leaked.
+    auto orig_task_queue = svr.new_task_queue;
+    svr.new_task_queue = [this, &svr, orig_task_queue]() -> httplib::TaskQueue * {
+        {
+            std::lock_guard<std::mutex> lk(http_server_mutex_);
+            if (http_state_ == HttpServerState::Stopping) {
+                svr.stop();
+            } else if (http_state_ == HttpServerState::Starting) {
+                http_state_ = HttpServerState::Running;
+            }
+        }
+        http_server_cv_.notify_all();
+        return orig_task_queue();
+    };
+
+    LOG_INFO("Starting HTTP server at " + server + ":" + std::to_string(port));
+    if (!svr.bind_to_port(this->server.c_str(), this->port)) {
+        LOG_ERROR("Failed to bind HTTP server at " + server + ":" + std::to_string(port));
+        return;
+    }
+
+    svr.listen_after_bind();
 }
 int PostData::get_dir_level(const std::string &path) 
 {

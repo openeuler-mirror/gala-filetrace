@@ -33,17 +33,15 @@
 #include <sys/types.h>
 #include <unistd.h>
 
+#include "cli_config.hpp"
 #include "stats.hpp"
-
-// Open TuiApp::running_ before tui_main.cpp includes tui.hpp (all data members
-// live in one contiguous private block, so layout matches tui.o).
-#define private public
 #include "tui.hpp"
-#undef private
+#include "tui_runtime.hpp"
 
-#define main tui_unused_main
-#include "../src/tui_main.cpp"
-#undef main
+static std::vector<std::string> load_config_list(const std::string &path)
+{
+    return load_monitor_config_list(path);
+}
 
 namespace {
 
@@ -162,7 +160,7 @@ public:
 
     ~SignalGuard()
     {
-        g_tui.store(nullptr, std::memory_order_release);
+        tui_set_active_app(nullptr);
         if (have_int_) {
             sigaction(SIGINT, &prev_int_, nullptr);
         }
@@ -257,7 +255,7 @@ static void test_demo_feed_should_do_nothing_when_not_running()
     std::atomic<bool> running{false};
     std::vector<std::string> paths = {"/etc/hosts"};
 
-    demo_feed(stats, paths, running);
+    tui_demo_feed(stats, paths, running);
 
     StatsSnapshot snap = stats.snapshot();
     CHECK(snap.total_events == 0);
@@ -270,7 +268,7 @@ static void test_demo_feed_should_generate_events_while_running()
     std::atomic<bool> running{true};
     std::vector<std::string> paths = {"/etc/hosts"};
 
-    std::thread feeder(demo_feed, std::ref(stats), std::cref(paths), std::ref(running));
+    std::thread feeder(tui_demo_feed, std::ref(stats), std::cref(paths), std::ref(running));
 
     // demo_feed emits its first burst immediately and then sleeps 200 ms
     // between bursts. Wait for the event to be visible instead of sleeping a
@@ -304,7 +302,7 @@ static void test_demo_feed_should_generate_events_while_running()
 static void test_tui_sig_handler_should_return_safely_when_g_tui_is_null()
 {
     SignalGuard guard;
-    g_tui.store(nullptr, std::memory_order_release);
+    tui_set_active_app(nullptr);
 
     tui_sig_handler(SIGINT);
     tui_sig_handler(SIGTERM);
@@ -313,7 +311,7 @@ static void test_tui_sig_handler_should_return_safely_when_g_tui_is_null()
     CHECK(raise(SIGINT) == 0);
     CHECK(signal(SIGTERM, tui_sig_handler) != SIG_ERR);
     CHECK(raise(SIGTERM) == 0);
-    CHECK(g_tui.load(std::memory_order_acquire) == nullptr);
+    CHECK(tui_get_active_app() == nullptr);
     std::cout << "test_tui_sig_handler_should_return_safely_when_g_tui_is_null passed" << std::endl;
 }
 
@@ -327,22 +325,23 @@ static void test_tui_sig_handler_should_request_stop_when_g_tui_published()
     CHECK(signal(SIGTERM, tui_sig_handler) != SIG_ERR);
 
     TuiApp tui_int(stats, opts);
-    CHECK(tui_int.running_.load());
-    g_tui.store(&tui_int, std::memory_order_release);
+    CHECK(tui_int.is_running());
+    tui_set_active_app(&tui_int);
     CHECK(raise(SIGINT) == 0);
-    CHECK(!tui_int.running_.load());
+    CHECK(!tui_int.is_running());
 
     TuiApp tui_term(stats, opts);
-    CHECK(tui_term.running_.load());
-    g_tui.store(&tui_term, std::memory_order_release);
+    CHECK(tui_term.is_running());
+    tui_set_active_app(&tui_term);
     CHECK(raise(SIGTERM) == 0);
-    CHECK(!tui_term.running_.load());
+    CHECK(!tui_term.is_running());
 
-    // After unpublishing g_tui, subsequent signals must no longer touch tui_term.
-    tui_term.running_.store(true);
-    g_tui.store(nullptr, std::memory_order_release);
+    // After unpublishing active app, subsequent signals must no longer stop a live TuiApp.
+    TuiApp tui_unpub(stats, opts);
+    CHECK(tui_unpub.is_running());
+    tui_set_active_app(nullptr);
     CHECK(raise(SIGINT) == 0);
-    CHECK(tui_term.running_.load());
+    CHECK(tui_unpub.is_running());
     std::cout << "test_tui_sig_handler_should_request_stop_when_g_tui_published passed" << std::endl;
 }
 

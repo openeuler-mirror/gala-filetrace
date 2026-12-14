@@ -3,7 +3,9 @@
 
 #include <atomic>
 #include <map>
+#include <optional>
 #include <string>
+#include <variant>
 #include <vector>
 
 #include "stats.hpp"
@@ -21,8 +23,14 @@ struct MouseEvent {
 // Which panel the keyboard focus is on.
 enum class Focus { Devices, Procs };
 
-// Which full-screen page is displayed.
-enum class Page { Main, Help, Detail };
+// Active full-screen page. DetailPage carries its target pid so the
+// detail target cannot drift out of sync with the active page.
+struct MainPage {};
+struct HelpPage {};
+struct DetailPage {
+    unsigned int pid = 0;
+};
+using PageState = std::variant<MainPage, HelpPage, DetailPage>;
 
 // Sort key for the process table.
 enum class SortColumn { Ops, Mem, Cpu, Pid, Cmd };
@@ -64,7 +72,8 @@ public:
     void run();
 
     // Request exit from another thread (e.g. signal handler).
-    void request_stop() { running_ = false; }
+    void request_stop() { running_.store(false, std::memory_order_release); }
+    bool is_running() const { return running_.load(std::memory_order_acquire); }
 
     // Sampling interval actually in use, i.e. after the constructor's
     // range clamp. Callers can log it; tests assert the clamp with it.
@@ -91,11 +100,12 @@ private:
     void render_procs();
     void render_footer();
     void render_help();
-    void render_detail();
+    void render_detail(unsigned int detail_pid);
 
     // --- view helpers ---
     ProcUsage usage_of(unsigned int pid) const;   // no-insert usage_ lookup
     void sort_rows();
+    void sync_selection_cursor();
     void clamp_cursors();
     void move_proc_cursor(int delta);
     void move_cursor(int delta);
@@ -130,10 +140,17 @@ private:
     //     erases every other pid at the end of each tick;
     //   * size is therefore bounded by MAX_USAGE_ENTRIES
     //     (= MAX_PROC_ENTRIES), enforced by a defensive trim as well.
+    struct UsageSample {
+        unsigned long long utime = 0;
+        unsigned long long stime = 0;
+        bool have = false;
+    };
     std::map<unsigned int, ProcUsage> usage_;
+    std::map<unsigned int, UsageSample> prev_usage_samples_;
+    std::map<unsigned int, UsageSample> cur_usage_samples_;
 
     // view state
-    Page page_ = Page::Main;
+    PageState page_ = MainPage{};
     Focus focus_ = Focus::Procs;
     SortColumn sort_col_ = SortColumn::Ops;
     bool sort_desc_ = true;
@@ -141,14 +158,16 @@ private:
     int proc_scroll_ = 0;                  // first visible row
     int device_scroll_ = 0;
     int h_scroll_ = 0;                     // horizontal command-line scroll
-    unsigned int detail_pid_ = 0;
-    bool selection_active_ = false;
-    unsigned int selected_pid_ = 0;   // pid behind the active selection
+    std::optional<unsigned int> selected_pid_;
 
     // cached screen geometry
     int rows_ = 0, cols_ = 0;
     int dev_height_ = 0;                   // device panel height
     int proc_top_ = 0, proc_height_ = 0;   // process table body area
 };
+
+void tui_set_active_app(TuiApp *tui);
+TuiApp *tui_get_active_app();
+void tui_sig_handler(int sig);
 
 #endif // TUI_HPP

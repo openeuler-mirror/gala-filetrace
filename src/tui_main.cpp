@@ -18,65 +18,19 @@
 #include <thread>
 #include <nlohmann/json.hpp>
 
+#include "cli_config.hpp"
 #include "stats.hpp"
 #include "tui.hpp"
-
-using json = nlohmann::json;
-
-static std::atomic<TuiApp *> g_tui{nullptr}; // published while the TUI runs
-
-static void tui_sig_handler(int)
-{
-    TuiApp *tui = g_tui.load(std::memory_order_acquire);
-    if (tui) {
-        tui->request_stop();
-    }
-}
+#include "tui_runtime.hpp"
 
 static std::vector<std::string> load_config_list(const std::string &path)
 {
-    std::vector<std::string> paths;
-    std::ifstream f(path);
-    if (!f.good()) {
-        return paths;
-    }
-    try {
-        json cfg = json::parse(f);
-        if (cfg.contains("config_list") && cfg["config_list"].is_array()) {
-            paths = cfg["config_list"].get<std::vector<std::string>>();
-        }
-    } catch (const std::exception &e) {
-        std::cerr << "Warning: failed to parse config: " << e.what() << std::endl;
+    std::string err;
+    std::vector<std::string> paths = load_monitor_config_list(path, &err);
+    if (!err.empty()) {
+        std::cerr << "Warning: failed to parse config: " << err << std::endl;
     }
     return paths;
-}
-
-// Demo event generator: fakes file operations on the configured paths so
-// the UI shows data without kernel tracing. Only for standalone preview.
-static void demo_feed(TraceStats &stats,
-                      const std::vector<std::string> &paths,
-                      std::atomic<bool> &running)
-{
-    const char *cmds[] = {"bash", "vim", "nginx", "python3", "rsync"};
-    int kinds[] = {SYS_write, SYS_copy_file_range, SYS_unlinkat, SYS_renameat2};
-    unsigned tick = 0;
-    while (running) {
-        for (size_t i = 0; i < paths.size(); i++) {
-            for (int k = 0; k < 3; k++) {
-                struct event e;
-                memset(&e, 0, sizeof(e));
-                e.pid = 1000 + (tick + k) % 7;
-                e.ppid = 1;
-                e.uid = 1000 + (int)i;
-                snprintf(e.cmd, sizeof(e.cmd), "%s",
-                         cmds[(tick + k) % 5]);
-                e.flag = kinds[(tick + k + (int)i) % 4];
-                stats.on_event(e, paths[i]);
-            }
-        }
-        tick++;
-        usleep(200 * 1000);
-    }
 }
 
 int main(int argc, char **argv)
@@ -89,29 +43,11 @@ int main(int argc, char **argv)
         switch (opt) {
             case 'c': config_file = optarg; break;
             case 'r': {
-                // strict parse: whole-string decimal, errno checked for
-                // overflow, junk or non-numeric input rejected
-                char *end = nullptr;
-                errno = 0;
-                long val = strtol(optarg, &end, 10);
-                if (errno == ERANGE || end == optarg || *end != '\0' ||
-                    val <= 0) {
-                    std::cerr << "Warning: invalid refresh interval '"
-                              << optarg << "', using 1000ms" << std::endl;
-                    val = 1000;
-                } else if (val < MIN_REFRESH_MS || val > MAX_REFRESH_MS) {
-                    // The TuiApp constructor clamps as well, but silently:
-                    // say so here, otherwise a -r 3600000 the user asked for
-                    // looks like a 60 s refresh that never happened.
-                    long clamped = val < MIN_REFRESH_MS ? MIN_REFRESH_MS
-                                                        : MAX_REFRESH_MS;
-                    std::cerr << "Warning: refresh interval " << val
-                              << "ms out of range [" << MIN_REFRESH_MS << ", "
-                              << MAX_REFRESH_MS << "], using " << clamped
-                              << "ms" << std::endl;
-                    val = clamped;
+                std::string warn;
+                refresh_ms = parse_refresh_interval_ms(optarg, MIN_REFRESH_MS, MAX_REFRESH_MS, &warn);
+                if (!warn.empty()) {
+                    std::cerr << warn << std::endl;
                 }
-                refresh_ms = (int)val;
                 break;
             }
             case 'd': demo = true; break;
@@ -163,7 +99,7 @@ int main(int argc, char **argv)
     // publish before registering the handlers: a signal may arrive the
     // instant the handler is installed (release store pairs with the
     // acquire load in the handler)
-    g_tui.store(&tui, std::memory_order_release);
+    tui_set_active_app(&tui);
     signal(SIGINT, tui_sig_handler);
     signal(SIGTERM, tui_sig_handler);
 
@@ -173,7 +109,7 @@ int main(int argc, char **argv)
     // serialize on TraceStats' internal mutex, so the demo feeder writing
     // here and the UI thread taking snapshots cannot race.
     if (demo) {
-        feeder = std::thread(demo_feed, std::ref(stats), paths, std::ref(running));
+        feeder = std::thread(tui_demo_feed, std::ref(stats), paths, std::ref(running));
     }
 
     tui.run();
@@ -189,6 +125,6 @@ int main(int argc, char **argv)
     // "force-kill on repeat signal" semantics.
     signal(SIGINT, SIG_DFL);
     signal(SIGTERM, SIG_DFL);
-    g_tui.store(nullptr, std::memory_order_release);
+    tui_set_active_app(nullptr);
     return 0;
 }

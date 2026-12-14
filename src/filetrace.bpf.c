@@ -744,7 +744,7 @@ int enter_execve(struct trace_event_raw_sys_enter *ctx)
     struct task_struct *p_parent = NULL;
     bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
     if (p_parent) {
-        bpf_probe_read(&p.pid, sizeof(p.pid), &p_parent->tgid);
+        bpf_probe_read(&p.ppid, sizeof(p.ppid), &p_parent->tgid);
         p.parent_start_time = task_start_boottime(p_parent);
     }
     p.start_time = current_start_boottime(t);
@@ -765,7 +765,7 @@ int sched_process_exec(struct trace_event_raw_sched_process_exec *ctx)
     struct task_struct *p_parent = NULL;
     bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
     if (p_parent) {
-        bpf_probe_read(&p.pid, sizeof(p.pid), &p_parent->tgid);
+        bpf_probe_read(&p.ppid, sizeof(p.ppid), &p_parent->tgid);
         p.parent_start_time = task_start_boottime(p_parent);
     }
     p.start_time = current_start_boottime(t);
