@@ -96,8 +96,8 @@ struct pinfo_t {
     char comm[MAX_CMD_LEN]; //pid command
     // No argv[] slots: the exec hooks only ever captured comm. A
     // sched_process_exec entry (which has no argv in its tracepoint ctx)
-    // overwrites the sys_enter_execve one, and ARGSIZE (16) would truncate
-    // most real paths anyway, so any argument fields here stayed empty.
+    // overwrites the sys_enter_execve one, and a 16-byte argv slot would
+    // truncate most real paths anyway, so any argument fields stayed empty.
 };
 
 enum syscall_flag {
