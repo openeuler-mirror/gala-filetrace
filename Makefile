@@ -1,6 +1,5 @@
 REQUIRED_TOOLS := clang bpftool
 REQUIRED_PKGS := libcurl-devel libbpf-devel zlib-devel nlohmann-json-devel bpftool clang llvm ncurses-devel
-REQUIRED_FILES := /usr/include/httplib.h
 
 SRC_DIR := src
 OUTPUT_DIR ?= output
@@ -161,17 +160,18 @@ deps:
 			echo "Found package: $$pkg"; \
 		fi \
 	done
-	@for path in $(REQUIRED_FILES); do \
-		if ! test -s $$path >/dev/null 2>&1; then \
-			echo "Missing file: $$path. Installing..."; \
-			if ! sudo yum install -y $$path; then \
-				echo "ERROR: failed to install file $$path" >&2; \
-				exit 1; \
-			fi; \
-		else \
-			echo "Found file: $$path"; \
-		fi \
-	done
+	@if ! test -s /usr/include/httplib.h && \
+	   ! test -s /usr/local/include/httplib.h; then \
+		echo "Missing httplib.h, installing cpp-httplib-devel..."; \
+		sudo yum install -y cpp-httplib-devel || sudo yum install -y cpp-httplib || exit 1; \
+		if ! test -s /usr/include/httplib.h && \
+		   ! test -s /usr/local/include/httplib.h; then \
+			echo "ERROR: httplib.h still missing after install" >&2; \
+			exit 1; \
+		fi; \
+	else \
+		echo "Found httplib.h"; \
+	fi
 
 RPMBUILD_DIR ?= $(HOME)/rpmbuild
 SPEC_FILE := config/gala-filetrace.spec
