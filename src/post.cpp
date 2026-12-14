@@ -579,8 +579,8 @@ int PostData::send(struct event e)
         return 1;
     }
     if(publish == false) {
-        LOG_INFO("Publishing is disabled, skip it.");
-        LOG_INFO("Data: " + data);
+        LOG_DEBUG("Publishing is disabled, skip it.");
+        LOG_DEBUG("Data: " + data);
         return 0;
     }
     if (!publish_worker_ok.load()) {
@@ -719,7 +719,7 @@ void PostData::print_event(const struct event *event)
     std::cout << "Syscall: " << syscall_name << ", ";
     std::cout << "File: " << fullpath << ", ";
     std::cout << "Old File: " << oldpath << std::endl;
-    LOG_INFO("Event Details: PID: " + std::to_string(event->pid) +
+    LOG_DEBUG("Event Details: PID: " + std::to_string(event->pid) +
                  ", PPID: " + std::to_string(event->ppid) +
                  ", Command: " + cmd +
                  ", Syscall: " + std::string(syscall_name) +
