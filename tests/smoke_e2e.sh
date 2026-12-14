@@ -60,7 +60,6 @@ cat > "$TMPDIR/cfg.json" <<JSON
   "config_list": ["$WATCHDIR/a.txt", "$WATCHDIR/b.txt"],
   "publish": true,
   "ragdoll_api": "http://127.0.0.1:18099/conftrace/data",
-  "node_name": "e2e-node",
   "server": "127.0.0.1",
   "port": $HTTP_PORT,
   "exporter_address": "127.0.0.1:$METRICS_PORT",
