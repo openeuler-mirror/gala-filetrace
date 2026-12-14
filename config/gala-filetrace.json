@@ -20,7 +20,6 @@
   "config_list":["/etc/hosts"],
   "publish": false,
   "ragdoll_api": "http://localhost:8080/conftrace/data",
-  "node_name": "node1",
   "server": "0.0.0.0",
   "port": 8080,
   "exporter_address": "0.0.0.0:9090",
