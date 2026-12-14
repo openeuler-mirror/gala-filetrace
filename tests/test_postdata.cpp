@@ -658,10 +658,15 @@ int main()
         assert(printed.str().find("File: /etc/hosts") != std::string::npos);
         assert(dispatch.get_events_from_queue(10).empty());
 
-        // Normal mode still caches accepted events when publishing is disabled.
+        // Normal mode still caches accepted events when publishing is disabled,
+        // and must stay silent on stdout: only verbose (-f) prints details.
         dispatch.verbose = false;
         dispatch.exporter_ptr = new PrometheusExporter("127.0.0.1:0", 30);
+        std::ostringstream daemon_output;
+        original = std::cout.rdbuf(daemon_output.rdbuf());
         assert(dispatch.process_event(accepted) == 0);
+        std::cout.rdbuf(original);
+        assert(daemon_output.str().empty());
         auto cached = dispatch.get_events_from_queue(10);
         assert(cached.size() == 1);
         assert(cached[0]["file"] == "/etc/hosts");
