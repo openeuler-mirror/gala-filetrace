@@ -13,6 +13,22 @@
 
 #define MAX_CMD_LEN 32
 
+#define PF_NAME_LEN 64
+
+struct pf_name_key {
+    char name[PF_NAME_LEN];
+};
+
+enum pf_stat_idx {
+    PF_STAT_LOOKUP = 0,
+    PF_STAT_HIT,
+    PF_STAT_DROP,
+    PF_STAT_BYPASS,
+    PF_STAT_RB_OUTPUT,
+    PF_STAT_RB_FAIL,
+    PF_STAT_MAX,
+};
+
 #ifndef S_IFMT
 #define S_IFMT  00170000
 #endif
@@ -127,5 +143,7 @@ static const char *nr_map[] = {
 #ifdef __cplusplus
 static_assert(sizeof(nr_map) / sizeof(nr_map[0]) == SYS_NR_MAX,
               "nr_map size must match SYS_NR_MAX");
+static_assert(sizeof(struct pf_name_key) == PF_NAME_LEN,
+              "pf_name_key size must be 64 bytes");
 #endif
 #endif // FILETRACE_H

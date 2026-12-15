@@ -3,15 +3,20 @@
 #undef NDEBUG
 #include <algorithm>
 #include <arpa/inet.h>
+#include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <iterator>
 #include <grp.h>
+#include <mutex>
 #include <netinet/in.h>
 #include <pwd.h>
+#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -24,6 +29,7 @@
 #include <nlohmann/json.hpp>
 #include "exporter.hpp"
 #include "post.hpp"
+#include "prefilter.hpp"
 #include "event_path.hpp"
 #include "filetrace.h"
 #include "logger.hpp"
@@ -2743,6 +2749,501 @@ int main()
         unlink(cfg_path.c_str());
         unlink(log_path.c_str());
         std::cout << "  PASS: PostData::reload_config unit tests" << std::endl;
+    }
+
+    // PostData + KernelPrefilter integration unit tests
+    {
+        struct TestPrefilterBackend : public PrefilterBackend {
+            enum class OpKind { Insert, Erase, SetEnabled };
+            struct Op {
+                OpKind kind;
+                std::string name;
+                bool enabled_val = false;
+            };
+
+            mutable std::mutex mu;
+            std::set<pf_name_key, PrefilterKeyLess> entries;
+            bool enabled = false;
+            std::vector<Op> ops;
+            int fail_insert_remaining = 0;
+            int fail_disable_remaining = 0;
+
+            int insert(const pf_name_key &k) override
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (fail_insert_remaining > 0) {
+                    --fail_insert_remaining;
+                    ops.push_back({OpKind::Insert,
+                                   std::string(k.name, strnlen(k.name, PF_NAME_LEN)),
+                                   false});
+                    return -1;
+                }
+                entries.insert(k);
+                ops.push_back({OpKind::Insert,
+                               std::string(k.name, strnlen(k.name, PF_NAME_LEN)),
+                               false});
+                return 0;
+            }
+
+            int erase(const pf_name_key &k) override
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                entries.erase(k);
+                ops.push_back({OpKind::Erase,
+                               std::string(k.name, strnlen(k.name, PF_NAME_LEN)),
+                               false});
+                return 0;
+            }
+
+            int set_enabled(bool on) override
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                if (!on && fail_disable_remaining > 0) {
+                    --fail_disable_remaining;
+                    ops.push_back({OpKind::SetEnabled, "", on});
+                    return -1;
+                }
+                enabled = on;
+                ops.push_back({OpKind::SetEnabled, "", on});
+                return 0;
+            }
+
+            bool is_enabled() const
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                return enabled;
+            }
+
+            bool contains_path(const std::string &path) const
+            {
+                pf_name_key k;
+                assert(make_prefilter_key(path, k));
+                std::lock_guard<std::mutex> lk(mu);
+                return entries.find(k) != entries.end();
+            }
+
+            std::set<pf_name_key, PrefilterKeyLess> snapshot_entries() const
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                return entries;
+            }
+
+            std::vector<Op> take_ops()
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                std::vector<Op> out;
+                out.swap(ops);
+                return out;
+            }
+        };
+
+        const std::string cfg_path = postdata_tmp_path("gala_test_prefilter_cfg.json");
+        const std::string log_path = postdata_tmp_path("gala_test_prefilter_log.log");
+        unlink(cfg_path.c_str());
+        unlink(log_path.c_str());
+        Logger::init(log_path, "info", 0);
+
+        auto write_text = [](const std::string &path, const std::string &content) {
+            std::ofstream ofs(path, std::ios::trunc);
+            assert(ofs.good());
+            ofs << content;
+            ofs.close();
+            assert(ofs.good());
+        };
+
+        json base_cfg = {
+            {"config_list", {"/etc/hosts"}},
+            {"skip_processes_list", {"bash"}},
+            {"log_level", "info"},
+            {"log_file", log_path},
+            {"log_size", 0},
+            {"max_dir_level", 4},
+            {"host_id", "host-pf"},
+            {"domain_name", "domain-pf"},
+            {"cluster_id", "cluster-pf"},
+            {"ragdoll_api", "http://127.0.0.1:18080/api"},
+            {"server", "127.0.0.1"},
+            {"port", 18085},
+            {"exporter_address", "127.0.0.1:18086"}
+        };
+
+        // 1. load_config validation for kernel_prefilter
+        {
+            write_text(cfg_path, base_cfg.dump(4));
+            PostData pd_default;
+            assert(pd_default.load_config(cfg_path) == 0);
+            assert(pd_default.kernel_prefilter == false);
+
+            json cfg_true = base_cfg;
+            cfg_true["kernel_prefilter"] = true;
+            write_text(cfg_path, cfg_true.dump(4));
+            PostData pd_true;
+            assert(pd_true.load_config(cfg_path) == 0);
+            assert(pd_true.kernel_prefilter == true);
+
+            const json invalid_values[] = {json("true"), json(1), json(nullptr)};
+            for (const auto &bad_val : invalid_values) {
+                json cfg_bad = base_cfg;
+                cfg_bad["kernel_prefilter"] = bad_val;
+                write_text(cfg_path, cfg_bad.dump(4));
+                PostData pd_bad;
+                assert(pd_bad.load_config(cfg_path) == -1);
+            }
+        }
+
+        // 2. reload_config with kernel_prefilter + KernelPrefilter attached +
+        //    two-phase publish ordering + rollback on non-boolean kernel_prefilter
+        {
+            write_text(cfg_path, base_cfg.dump(4));
+            PostData pd;
+            pd.config_json = cfg_path;
+            assert(pd.load_config(cfg_path) == 0);
+            assert(pd.kernel_prefilter == false);
+
+            TestPrefilterBackend backend;
+            KernelPrefilter pf(backend);
+            pd.set_prefilter(&pf);
+            assert(pf.enabled() == false);
+
+            // Toggle false -> true
+            json cfg_on = base_cfg;
+            cfg_on["kernel_prefilter"] = true;
+            write_text(cfg_path, cfg_on.dump(4));
+            assert(pd.reload_config() == 0);
+            assert(pd.kernel_prefilter == true);
+            assert(pf.enabled() == true);
+            assert(backend.is_enabled() == true);
+            assert(backend.contains_path("/etc/hosts") == true);
+            assert(pf.key_count() == 1);
+
+            const auto enable_ops = backend.take_ops();
+            size_t insert_hosts_idx = enable_ops.size();
+            size_t set_on_idx = enable_ops.size();
+            for (size_t i = 0; i < enable_ops.size(); ++i) {
+                if (enable_ops[i].kind == TestPrefilterBackend::OpKind::Insert &&
+                    enable_ops[i].name == "hosts") {
+                    insert_hosts_idx = i;
+                }
+                if (enable_ops[i].kind == TestPrefilterBackend::OpKind::SetEnabled &&
+                    enable_ops[i].enabled_val) {
+                    set_on_idx = i;
+                }
+            }
+            assert(insert_hosts_idx < enable_ops.size());
+            assert(set_on_idx < enable_ops.size());
+            assert(insert_hosts_idx < set_on_idx);
+
+            // Active-to-active update: new key inserted before old key erased
+            json cfg_swap = cfg_on;
+            cfg_swap["config_list"] = {"/etc/passwd"};
+            write_text(cfg_path, cfg_swap.dump(4));
+            assert(pd.reload_config() == 0);
+            assert(pd.kernel_prefilter == true);
+            assert(pf.enabled() == true);
+            assert(backend.is_enabled() == true);
+            assert(backend.contains_path("/etc/passwd") == true);
+            assert(backend.contains_path("/etc/hosts") == false);
+            assert(pf.key_count() == 1);
+
+            const auto swap_ops = backend.take_ops();
+            size_t insert_passwd_idx = swap_ops.size();
+            size_t erase_hosts_idx = swap_ops.size();
+            for (size_t i = 0; i < swap_ops.size(); ++i) {
+                if (swap_ops[i].kind == TestPrefilterBackend::OpKind::Insert &&
+                    swap_ops[i].name == "passwd") {
+                    insert_passwd_idx = i;
+                }
+                if (swap_ops[i].kind == TestPrefilterBackend::OpKind::Erase &&
+                    swap_ops[i].name == "hosts") {
+                    erase_hosts_idx = i;
+                }
+                if (swap_ops[i].kind == TestPrefilterBackend::OpKind::SetEnabled) {
+                    assert(swap_ops[i].enabled_val == true);
+                }
+            }
+            assert(insert_passwd_idx < swap_ops.size());
+            assert(erase_hosts_idx < swap_ops.size());
+            assert(insert_passwd_idx < erase_hosts_idx);
+
+            // Non-boolean kernel_prefilter in reload file is rejected atomically
+            const json invalid_values[] = {json("true"), json(1), json(nullptr)};
+            for (const auto &bad_val : invalid_values) {
+                json cfg_bad = cfg_swap;
+                cfg_bad["config_list"] = {"/etc/shadow"};
+                cfg_bad["kernel_prefilter"] = bad_val;
+                write_text(cfg_path, cfg_bad.dump(4));
+                assert(pd.reload_config() == -1);
+                assert(pd.kernel_prefilter == true);
+                assert(pd.conf_list == (std::vector<std::string>{"/etc/passwd"}));
+                assert(pf.enabled() == true);
+                assert(backend.is_enabled() == true);
+                assert(backend.contains_path("/etc/passwd") == true);
+                assert(backend.contains_path("/etc/shadow") == false);
+            }
+
+            // Toggle true -> false: disables prefilter without erasing existing keys
+            json cfg_off = cfg_swap;
+            cfg_off["kernel_prefilter"] = false;
+            write_text(cfg_path, cfg_off.dump(4));
+            assert(pd.reload_config() == 0);
+            assert(pd.kernel_prefilter == false);
+            assert(pf.enabled() == false);
+            assert(backend.is_enabled() == false);
+            assert(backend.contains_path("/etc/passwd") == true);
+            assert(pf.key_count() == 1);
+        }
+
+        // 3. -f (verbose = true, monitor_file_path) union with conf_list
+        {
+            json cfg_on = base_cfg;
+            cfg_on["kernel_prefilter"] = true;
+            write_text(cfg_path, cfg_on.dump(4));
+
+            PostData pd;
+            pd.config_json = cfg_path;
+            pd.verbose = true;
+            pd.monitor_file_path = "/var/log/custom.conf";
+            assert(pd.load_config(cfg_path) == 0);
+
+            TestPrefilterBackend backend;
+            KernelPrefilter pf(backend);
+            pd.set_prefilter(&pf);
+
+            assert(pd.reload_config() == 0);
+            assert(pf.enabled() == true);
+            assert(backend.contains_path("/etc/hosts") == true);
+            assert(backend.contains_path("/var/log/custom.conf") == true);
+            assert(pf.key_count() == 2);
+
+            assert(pd.update_config(json{{"conf", "/etc/passwd"}, {"action", "add"}}) == 0);
+            assert(backend.contains_path("/etc/hosts") == true);
+            assert(backend.contains_path("/etc/passwd") == true);
+            assert(backend.contains_path("/var/log/custom.conf") == true);
+            assert(pf.key_count() == 3);
+
+            assert(pd.update_config(json{{"conf", "/etc/hosts"}, {"action", "remove"}}) == 0);
+            assert(backend.contains_path("/etc/hosts") == false);
+            assert(backend.contains_path("/etc/passwd") == true);
+            assert(backend.contains_path("/var/log/custom.conf") == true);
+            assert(pf.key_count() == 2);
+
+            json cfg_reload = cfg_on;
+            cfg_reload["config_list"] = {"/etc/group"};
+            write_text(cfg_path, cfg_reload.dump(4));
+            assert(pd.reload_config() == 0);
+            assert(backend.contains_path("/etc/group") == true);
+            assert(backend.contains_path("/etc/passwd") == false);
+            assert(backend.contains_path("/var/log/custom.conf") == true);
+            assert(pf.key_count() == 2);
+        }
+
+        // 4. Barrier-synchronized update_config + reload_config + prefilter readers
+        {
+            json cfg_on = base_cfg;
+            cfg_on["kernel_prefilter"] = true;
+            cfg_on["config_list"] = {"/etc/hosts"};
+            write_text(cfg_path, cfg_on.dump(4));
+
+            PostData pd;
+            pd.config_json = cfg_path;
+            assert(pd.load_config(cfg_path) == 0);
+
+            TestPrefilterBackend backend;
+            KernelPrefilter pf(backend);
+            pd.set_prefilter(&pf);
+            assert(pd.reload_config() == 0);
+
+            std::mutex start_mu;
+            std::condition_variable start_cv;
+            int ready_count = 0;
+            bool go = false;
+            auto wait_start = [&]() {
+                std::unique_lock<std::mutex> lk(start_mu);
+                ++ready_count;
+                if (ready_count == 3) {
+                    go = true;
+                    start_cv.notify_all();
+                } else {
+                    start_cv.wait(lk, [&]() { return go; });
+                }
+            };
+
+            std::atomic<bool> writers_done{false};
+            std::atomic<int> reader_iters{0};
+
+            std::thread t_update([&]() {
+                wait_start();
+                for (int i = 0; i < 20; ++i) {
+                    assert(pd.update_config(json{{"conf", "/etc/dyn_a.conf"}, {"action", "add"}}) == 0);
+                    assert(pd.update_config(json{{"conf", "/etc/dyn_b.conf"}, {"action", "add"}}) == 0);
+                    assert(pd.update_config(json{{"conf", "/etc/dyn_a.conf"}, {"action", "remove"}}) == 0);
+                    assert(pd.update_config(json{{"conf", "/etc/dyn_b.conf"}, {"action", "remove"}}) == 0);
+                }
+            });
+
+            std::thread t_reload([&]() {
+                wait_start();
+                for (int i = 0; i < 20; ++i) {
+                    assert(pd.reload_config() == 0);
+                }
+            });
+
+            std::thread t_reader([&]() {
+                wait_start();
+                do {
+                    assert(pf.enabled() == true);
+                    assert(pf.key_count() >= 1);
+                    assert(pf.sync_error_count() == 0);
+                    reader_iters.fetch_add(1, std::memory_order_relaxed);
+                } while (!writers_done.load(std::memory_order_acquire));
+            });
+
+            t_update.join();
+            t_reload.join();
+            writers_done.store(true, std::memory_order_release);
+            t_reader.join();
+
+            assert(reader_iters.load(std::memory_order_relaxed) >= 1);
+            assert(pd.kernel_prefilter == true);
+            assert(pf.enabled() == true);
+            assert(pf.sync_error_count() == 0);
+            assert(backend.is_enabled() == true);
+
+            std::set<pf_name_key, PrefilterKeyLess> expected_keys;
+            for (const auto &path : pd.conf_list) {
+                pf_name_key k;
+                assert(make_prefilter_key(path, k));
+                expected_keys.insert(k);
+            }
+            const auto installed = backend.snapshot_entries();
+            assert(installed.size() == expected_keys.size());
+            assert(std::equal(installed.begin(), installed.end(), expected_keys.begin(),
+                              [](const pf_name_key &a, const pf_name_key &b) {
+                                  return std::memcmp(a.name, b.name, PF_NAME_LEN) == 0;
+                              }));
+            assert(pf.key_count() == expected_keys.size());
+        }
+
+        // 5. Reject publishing config when insert + fallback disable both fail
+        {
+            json cfg_on = base_cfg;
+            cfg_on["kernel_prefilter"] = true;
+            cfg_on["config_list"] = {"/etc/hosts"};
+            write_text(cfg_path, cfg_on.dump(4));
+
+            PostData pd;
+            pd.config_json = cfg_path;
+            assert(pd.load_config(cfg_path) == 0);
+
+            TestPrefilterBackend backend;
+            KernelPrefilter pf(backend);
+            pd.set_prefilter(&pf);
+            assert(pd.reload_config() == 0);
+            assert(pf.state() == PrefilterState::Active);
+            assert(backend.is_enabled() == true);
+
+            // 5a. reload_config: insert fails AND disable fails -> reject publish
+            json cfg_next = cfg_on;
+            cfg_next["config_list"] = {"/etc/hosts", "/etc/passwd"};
+            write_text(cfg_path, cfg_next.dump(4));
+            backend.fail_insert_remaining = 1;
+            backend.fail_disable_remaining = 1;
+            assert(pd.reload_config() == -1);
+            assert(pf.state() == PrefilterState::Faulted);
+            assert(backend.is_enabled() == true);
+            assert(pd.conf_list == (std::vector<std::string>{"/etc/hosts"}));
+            assert(backend.contains_path("/etc/hosts") == true);
+            assert(backend.contains_path("/etc/passwd") == false);
+
+            // 5b. update_config: insert fails AND disable fails -> reject before disk write
+            write_text(cfg_path, cfg_on.dump(4));
+            backend.fail_insert_remaining = 1;
+            backend.fail_disable_remaining = 2;  // covers both Faulted retry and fallback disable
+            assert(pd.update_config(json{{"conf", "/etc/shadow"}, {"action", "add"}}) == -1);
+            assert(pf.state() == PrefilterState::Faulted);
+            assert(backend.is_enabled() == true);
+            assert(pd.conf_list == (std::vector<std::string>{"/etc/hosts"}));
+            {
+                std::ifstream ifs(cfg_path);
+                json on_disk;
+                ifs >> on_disk;
+                assert(on_disk["config_list"].get<std::vector<std::string>>() ==
+                       (std::vector<std::string>{"/etc/hosts"}));
+            }
+
+            // 5c. reload_config with want_enabled=false while disable fails -> reject publish
+            json cfg_off_expand = cfg_on;
+            cfg_off_expand["kernel_prefilter"] = false;
+            cfg_off_expand["config_list"] = {"/etc/hosts", "/etc/group"};
+            write_text(cfg_path, cfg_off_expand.dump(4));
+            backend.fail_disable_remaining = 1;
+            assert(pd.reload_config() == -1);
+            assert(pf.state() == PrefilterState::Faulted);
+            assert(backend.is_enabled() == true);
+            assert(pd.kernel_prefilter == true);
+            assert(pd.conf_list == (std::vector<std::string>{"/etc/hosts"}));
+
+            // 5d. reload_config: insert fails BUT fallback disable succeeds -> safe degraded publish
+            write_text(cfg_path, cfg_next.dump(4));
+            backend.fail_insert_remaining = 1;
+            assert(pd.reload_config() == 0);
+            assert(pf.state() == PrefilterState::Faulted);
+            assert(backend.is_enabled() == false);
+            assert(pd.conf_list == (std::vector<std::string>{"/etc/hosts", "/etc/passwd"}));
+
+            // 5e. startup constructor: prepare_update fails (insert + disable both fail) -> throws
+            {
+                TestPrefilterBackend ctor_backend;
+                KernelPrefilter ctor_pf(ctor_backend);
+                const auto prep = ctor_pf.prepare_update({"/etc/hosts"}, true);
+                assert(prep);
+                ctor_pf.commit_cleanup(prep);
+                assert(ctor_pf.state() == PrefilterState::Active);
+
+                write_text(cfg_path, cfg_next.dump(4));
+                ctor_backend.fail_insert_remaining = 1;
+                ctor_backend.fail_disable_remaining = 1;
+
+                bool threw = false;
+                try {
+                    PostData ctor_pd(0, cfg_path, false, "", &ctor_pf, nullptr);
+                    (void)ctor_pd;
+                } catch (const std::runtime_error &e) {
+                    threw = std::string(e.what()).find("Kernel prefilter failed") != std::string::npos;
+                }
+                assert(threw);
+                assert(ctor_pf.state() == PrefilterState::Faulted);
+                assert(ctor_backend.is_enabled() == true);
+            }
+
+            // 5f. startup constructor: want_enabled=false while disable fails -> throws
+            {
+                TestPrefilterBackend ctor_backend;
+                KernelPrefilter ctor_pf(ctor_backend);
+                const auto prep = ctor_pf.prepare_update({"/etc/hosts"}, true);
+                assert(prep);
+                ctor_pf.commit_cleanup(prep);
+                assert(ctor_pf.state() == PrefilterState::Active);
+
+                write_text(cfg_path, cfg_off_expand.dump(4));
+                ctor_backend.fail_disable_remaining = 1;
+
+                bool threw = false;
+                try {
+                    PostData ctor_pd(0, cfg_path, false, "", &ctor_pf, nullptr);
+                    (void)ctor_pd;
+                } catch (const std::runtime_error &e) {
+                    threw = std::string(e.what()).find("Kernel prefilter failed") != std::string::npos;
+                }
+                assert(threw);
+                assert(ctor_pf.state() == PrefilterState::Faulted);
+                assert(ctor_backend.is_enabled() == true);
+            }
+        }
+
+        unlink(cfg_path.c_str());
+        unlink(log_path.c_str());
+        std::cout << "  PASS: PostData + KernelPrefilter integration unit tests" << std::endl;
     }
 
     std::cout << "All PostData unit tests passed." << std::endl;

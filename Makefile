@@ -77,9 +77,9 @@ help:
 	@echo "  rpm              Build RPM package via config/gala-filetrace.spec"
 	@echo ""
 	@echo "Test & check targets:"
-	@echo "  test-unit        Fast user-space unit tests: logger, stats (no BTF/eBPF, macOS/Linux)"
-	@echo "  test-asan-unit   ASan/UBSan user-space unit tests: logger, stats (no BTF/eBPF, output/asan/)"
-	@echo "  test             Full unit test suite: 6 binaries incl. test_filetrace (compiles BPF, no kernel load)"
+	@echo "  test-unit        Fast user-space unit tests: logger, stats, prefilter (no BTF/eBPF, macOS/Linux)"
+	@echo "  test-asan-unit   ASan/UBSan user-space unit tests: logger, stats, prefilter (no BTF/eBPF, output/asan/)"
+	@echo "  test             Full unit test suite: 8 binaries incl. test_filetrace (compiles BPF, no kernel load)"
 	@echo "  test-asan        Full ASan/UBSan unit test suite in output/asan/ (compiles BPF, no kernel load)"
 	@echo "  test-e2e         Real eBPF E2E smoke test via tests/smoke_e2e.sh (Linux, requires root)"
 	@echo "  lint             Run clang-tidy on src/*.cpp and src/include/ (requires clang-tidy + BPF skel)"
@@ -89,7 +89,7 @@ help:
 clean:
 	@echo "Cleaning up ..."
 	@rm -rf $(OUTPUT_DIR) filetrace filetrace-tui filetrace.o filetrace.skel.h vmlinux.h
-	@rm -f tests/test_postdata tests/test_filetrace tests/test_logger tests/test_exporter tests/test_stats tests/test_tui tests/test_tui_main
+	@rm -f tests/test_postdata tests/test_filetrace tests/test_logger tests/test_exporter tests/test_stats tests/test_tui tests/test_tui_main tests/test_prefilter
  
 vmlinux.h:
 	@echo "Generating kernel type header ..."
@@ -198,7 +198,7 @@ rpm:
 	@echo "RPM package(s) created in $(RPMBUILD_DIR)/RPMS/ :"
 	@ls -lh $(RPMBUILD_DIR)/RPMS/
 
-test-unit: $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/stats.o
+test-unit: $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/prefilter.o
 	@echo "Building and running Logger unit tests"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_logger tests/test_logger.cpp $(OUTPUT_DIR)/logger.o -pthread
 	@./tests/test_logger
@@ -207,16 +207,20 @@ test-unit: $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/stats.o
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_stats tests/test_stats.cpp $(OUTPUT_DIR)/stats.o -pthread
 	@./tests/test_stats
 
+	@echo "Building and running KernelPrefilter unit tests"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_prefilter tests/test_prefilter.cpp $(OUTPUT_DIR)/prefilter.o -pthread
+	@./tests/test_prefilter
+
 test-e2e: filetrace
 	@bash tests/smoke_e2e.sh
 
 test: all
 	@echo "Building and running PostData unit tests"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_postdata tests/test_postdata.cpp $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_postdata tests/test_postdata.cpp $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/prefilter.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_postdata
 
 	@echo "Building and running filetrace runtime unit tests"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_filetrace tests/test_filetrace.cpp $(OUTPUT_DIR)/filetrace_runtime.o $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_filetrace tests/test_filetrace.cpp $(OUTPUT_DIR)/filetrace_runtime.o $(OUTPUT_DIR)/post.o $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(OUTPUT_DIR)/prefilter.o $(LDFLAGS) $(TUILDFLAGS)
 	@./tests/test_filetrace
 
 	@echo "Building and running Logger unit tests"
@@ -224,12 +228,16 @@ test: all
 	@./tests/test_logger
 
 	@echo "Building and running PrometheusExporter unit tests"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_exporter tests/test_exporter.cpp $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/logger.o $(LDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_exporter tests/test_exporter.cpp $(OUTPUT_DIR)/exporter.o $(OUTPUT_DIR)/bpf_prefilter_backend.o $(OUTPUT_DIR)/prefilter.o $(OUTPUT_DIR)/logger.o $(LDFLAGS)
 	@./tests/test_exporter
 
 	@echo "Building and running TraceStats unit tests"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_stats tests/test_stats.cpp $(OUTPUT_DIR)/stats.o $(LDFLAGS) -pthread
 	@./tests/test_stats
+
+	@echo "Building and running KernelPrefilter unit tests"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_prefilter tests/test_prefilter.cpp $(OUTPUT_DIR)/prefilter.o $(LDFLAGS) -pthread
+	@./tests/test_prefilter
 
 	@echo "Building and running TuiApp unit tests"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(CXXFLAGS) $(CINCLUDE) -o tests/test_tui tests/test_tui.cpp $(OUTPUT_DIR)/tui.o $(OUTPUT_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
@@ -249,7 +257,7 @@ $(ASAN_DIR)/%.o: $(SRC_DIR)/%.cpp | $(ASAN_DIR)
 
 -include $(ASAN_OBJS:.o=.d)
 
-test-asan-unit: $(ASAN_DIR)/logger.o $(ASAN_DIR)/stats.o
+test-asan-unit: $(ASAN_DIR)/logger.o $(ASAN_DIR)/stats.o $(ASAN_DIR)/prefilter.o
 	@echo "Building and running Logger unit tests (ASan/UBSan)"
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_logger tests/test_logger.cpp $(ASAN_DIR)/logger.o -pthread
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_logger
@@ -258,17 +266,21 @@ test-asan-unit: $(ASAN_DIR)/logger.o $(ASAN_DIR)/stats.o
 	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_stats tests/test_stats.cpp $(ASAN_DIR)/stats.o -pthread
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_stats
 
-test-asan: filetrace.skel.h test-asan-unit $(ASAN_DIR)/filetrace_runtime.o $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/tui_runtime.o $(ASAN_DIR)/tui_main.o
+	@echo "Building and running KernelPrefilter unit tests (ASan/UBSan)"
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_prefilter tests/test_prefilter.cpp $(ASAN_DIR)/prefilter.o -pthread
+	@$(ASAN_ENV) ./$(ASAN_DIR)/test_prefilter
+
+test-asan: filetrace.skel.h test-asan-unit $(ASAN_DIR)/filetrace_runtime.o $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/bpf_prefilter_backend.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/tui_runtime.o $(ASAN_DIR)/tui_main.o $(ASAN_DIR)/prefilter.o
 	@echo "Building and running PostData unit tests (ASan/UBSan)"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_postdata tests/test_postdata.cpp $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_postdata tests/test_postdata.cpp $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(ASAN_DIR)/prefilter.o $(LDFLAGS) $(TUILDFLAGS)
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_postdata
 
 	@echo "Building and running filetrace runtime unit tests (ASan/UBSan)"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_filetrace tests/test_filetrace.cpp $(ASAN_DIR)/filetrace_runtime.o $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(LDFLAGS) $(TUILDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_filetrace tests/test_filetrace.cpp $(ASAN_DIR)/filetrace_runtime.o $(ASAN_DIR)/post.o $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(ASAN_DIR)/tui.o $(ASAN_DIR)/stats.o $(ASAN_DIR)/prefilter.o $(LDFLAGS) $(TUILDFLAGS)
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_filetrace
 
 	@echo "Building and running PrometheusExporter unit tests (ASan/UBSan)"
-	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_exporter tests/test_exporter.cpp $(ASAN_DIR)/exporter.o $(ASAN_DIR)/logger.o $(LDFLAGS)
+	@$(CLANGXX) $(PROJ_CXXFLAGS) $(ASAN_FLAGS) $(CXXFLAGS) $(CINCLUDE) -o $(ASAN_DIR)/test_exporter tests/test_exporter.cpp $(ASAN_DIR)/exporter.o $(ASAN_DIR)/bpf_prefilter_backend.o $(ASAN_DIR)/prefilter.o $(ASAN_DIR)/logger.o $(LDFLAGS)
 	@$(ASAN_ENV) ./$(ASAN_DIR)/test_exporter
 
 	@echo "Building and running TuiApp unit tests (ASan/UBSan)"

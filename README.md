@@ -167,7 +167,7 @@ kill -HUP <pid>
 
 热重载行为说明：
 
-- 仅热更新 `config_list`、`skip_processes_list` 和 `log_level`。
+- 仅热更新 `config_list`、`skip_processes_list`、`log_level` 和 `kernel_prefilter`。
 - 校验采用全有或全无策略，若配置文件无法读取、JSON 非法或任一热重载字段不合法，将记录 `ERROR` 并保留旧配置继续运行。
 - 若同时修改了其他仅启动期生效的字段（如 `port`、`log_file`、`exporter_address` 等），会记录 `WARN` 提示重启生效，并在内存中保留最新配置以避免后续 HTTP 接口写回时覆盖磁盘修改。
 - 终端监控模式（`-t`）下 `SIGHUP` 仍作为退出信号处理，确保终端断开时安全退出。
@@ -232,6 +232,7 @@ filetrace-tui -d
 | `skip_processes_list` | array | 无（**必填**） | 需要忽略的进程名列表，可为空数组 `[]`（支持 `SIGHUP` 热重载） |
 | `ragdoll_api` | string | 无（**必填**） | `gala-ragdoll` 接收接口 URL；即使 `publish` 为 `false`，配置中也需保留该键 |
 | `publish` | bool | `false` | 是否异步推送事件到 `gala-ragdoll`；为 `true` 时同时启动内置 HTTP Server |
+| `kernel_prefilter` | bool | `false` | 是否启用 eBPF 内核态文件名（basename）预过滤，在写入 ring buffer 前丢弃无关文件事件；仅在守护进程精确路径匹配模式下生效，`-t` 终端目录前缀监控模式不启用（支持 `SIGHUP` 热重载） |
 | `exporter_address` | string | `0.0.0.0:8080` | Prometheus Exporter 监听地址（仓库默认配置文件为 `0.0.0.0:9090`；`publish` 为 `true` 时需避免与 `server:port` 端口冲突） |
 | `server` | string | `0.0.0.0` | HTTP API 监听地址，须为合法 IPv4 |
 | `port` | int | `8080` | HTTP API 监听端口，有效范围 `1`–`65535` |
@@ -251,6 +252,15 @@ filetrace-tui -d
 - `file_access_total`：监控文件命中事件总计数（Counter）。
 - `filetrace_info_record`：首个命中事件后创建，按 `operation`、`cmd`、`pid`、`ppid`、`uid`、`gid`、`inode`、`file` 标签记录文件访问明细（Gauge，值为 `pid`）。
 - `filetrace_info_last_access_seconds`：与 `filetrace_info_record` 共用标签与 4096 组序列上限（超时自动清理），记录最近一次访问的 Unix 时间戳（Gauge）。
+- `filetrace_prefilter_enabled`：内核态预过滤当前是否生效（Gauge，`1` 表示生效，`0` 表示关闭或故障回退）。
+- `filetrace_prefilter_keys`：当前已同步到内核态 `pf_names` Map 的 basename 键数量（Gauge）。
+- `filetrace_prefilter_sync_errors_total`：用户态同步预过滤 Map 或开关时发生的错误总次数（Counter）。
+- `filetrace_prefilter_lookup_total`：内核态预过滤查找总次数（Counter）。
+- `filetrace_prefilter_hit_total`：内核态预过滤命中总次数（Counter）。
+- `filetrace_prefilter_drop_total`：内核态预过滤丢弃的事件总次数（Counter）。
+- `filetrace_prefilter_bypass_total`：绕过内核态预过滤直接放行的事件总次数（Counter）。
+- `filetrace_ringbuf_output_total`：向 BPF ring buffer 尝试提交的总次数，包含失败次数（Counter）。
+- `filetrace_ringbuf_output_failed_total`：BPF ring buffer 提交失败总次数（Counter）。
 
 ## HTTP API 参考
 

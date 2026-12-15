@@ -63,6 +63,27 @@ struct {
     __uint(max_entries, 1 << 24); // 16MB ring buffer
 } events SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, __u32);
+    __uint(max_entries, 1);
+} pf_enabled_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_HASH);
+    __type(key, struct pf_name_key);
+    __type(value, __u8);
+    __uint(max_entries, 4096);
+} pf_names SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, __u64);
+    __uint(max_entries, PF_STAT_MAX);
+} pf_stats SEC(".maps");
+
 static __always_inline struct mount *real_mount(struct vfsmount *mnt)
 {
     return container_of(mnt, struct mount, mnt);
@@ -125,43 +146,168 @@ int init_sample_root(const struct trace_event_raw_sys_enter *ctx)
     return 0;
 }
 
-// Acquire the per-CPU scratch event after enforcing self-filtering and caller
-// view isolation (same mount namespace and same fs->root as the tracer).
-static __always_inline struct event *bpf_acquire_event(struct task_struct *t,
-                                                       struct root_cfg **out_cfg)
+// Enforce self-filtering and caller view isolation (same mount namespace and
+// same fs->root as the tracer).
+static __always_inline bool bpf_is_target_task(struct task_struct *t,
+                                               struct root_cfg **out_cfg)
 {
     __u32 current_tgid = bpf_get_current_pid_tgid() >> 32;
     if (self_tgid != 0 && current_tgid == self_tgid) {
-        return NULL;
+        return false;
     }
 
     __u32 key = 0;
     struct root_cfg *cfg = bpf_map_lookup_elem(&root_cfg_map, &key);
     if (!cfg || !cfg->initialized) {
-        return NULL;
+        return false;
     }
 
     struct nsproxy *nsproxy = BPF_CORE_READ(t, nsproxy);
     struct mnt_namespace *mnt_ns = BPF_CORE_READ(nsproxy, mnt_ns);
     __u32 inum = BPF_CORE_READ(mnt_ns, ns.inum);
     if (self_mnt_ns_inum != 0 && inum != self_mnt_ns_inum) {
-        return NULL;
+        return false;
     }
 
     struct fs_struct *fs = BPF_CORE_READ(t, fs);
     struct vfsmount *cur_root_mnt = BPF_CORE_READ(fs, root.mnt);
     struct dentry *cur_root_dentry = BPF_CORE_READ(fs, root.dentry);
     if ((__u64)cur_root_mnt != cfg->root_mnt || (__u64)cur_root_dentry != cfg->root_dentry) {
-        return NULL;
+        return false;
     }
 
+    *out_cfg = cfg;
+    return true;
+}
+
+static __always_inline struct event *bpf_acquire_scratch(void)
+{
+    __u32 key = 0;
     struct event_scratch *sc = bpf_map_lookup_elem(&event_scratch_map, &key);
     if (!sc) {
         return NULL;
     }
     __builtin_memset(&sc->ev, 0, EVENT_HDR_SIZE);
-    *out_cfg = cfg;
     return &sc->ev;
+}
+
+static __always_inline struct event *bpf_acquire_event(struct task_struct *t,
+                                                       struct root_cfg **out_cfg)
+{
+    if (!bpf_is_target_task(t, out_cfg)) {
+        return NULL;
+    }
+    return bpf_acquire_scratch();
+}
+
+struct seqcount___core {
+    unsigned int sequence;
+} __attribute__((preserve_access_index));
+
+struct seqcount_spinlock___core {
+    struct seqcount___core seqcount;
+} __attribute__((preserve_access_index));
+
+struct dentry___post510 {
+    struct seqcount_spinlock___core d_seq;
+} __attribute__((preserve_access_index));
+
+struct dentry___pre510 {
+    struct seqcount___core d_seq;
+} __attribute__((preserve_access_index));
+
+static __always_inline int pf_read_dentry_seq(struct dentry *dentry, unsigned int *seq)
+{
+    struct dentry___post510 *d_post = (struct dentry___post510 *)dentry;
+    if (bpf_core_field_exists(d_post->d_seq.seqcount.sequence)) {
+        return bpf_core_read(seq, sizeof(*seq), &d_post->d_seq.seqcount.sequence);
+    }
+    struct dentry___pre510 *d_pre = (struct dentry___pre510 *)dentry;
+    if (bpf_core_field_exists(d_pre->d_seq.sequence)) {
+        return bpf_core_read(seq, sizeof(*seq), &d_pre->d_seq.sequence);
+    }
+    return -1;
+}
+
+static __always_inline void pf_stat_inc(__u32 idx)
+{
+    __u64 *cnt = bpf_map_lookup_elem(&pf_stats, &idx);
+    if (cnt) {
+        (*cnt)++;
+    }
+}
+
+static __always_inline bool pf_should_emit(struct vfsmount *mnt,
+                                           struct dentry *dentry,
+                                           const struct root_cfg *cfg)
+{
+    __u32 enabled_key = 0;
+    __u32 *enabled = bpf_map_lookup_elem(&pf_enabled_map, &enabled_key);
+    if (!enabled || !*enabled) {
+        return true;
+    }
+    if (!mnt || !dentry) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    if (cfg && (__u64)mnt == cfg->root_mnt && (__u64)dentry == cfg->root_dentry) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    struct dentry *mnt_root = NULL;
+    if (bpf_core_read(&mnt_root, sizeof(mnt_root), &mnt->mnt_root) < 0 || !mnt_root) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    unsigned int seq1 = 0;
+    if (pf_read_dentry_seq(dentry, &seq1) < 0 || (seq1 & 1)) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    struct dentry *d_parent = NULL;
+    if (bpf_core_read(&d_parent, sizeof(d_parent), &dentry->d_parent) < 0 || !d_parent) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    if (dentry == mnt_root || dentry == d_parent) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    struct qstr q = {};
+    if (bpf_core_read(&q, sizeof(q), &dentry->d_name) < 0 || !q.name ||
+        q.len == 0 || q.len >= PF_NAME_LEN) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    struct pf_name_key k = {};
+    long n = bpf_probe_read_kernel_str(k.name, sizeof(k.name), q.name);
+    if (n != (long)(q.len + 1)) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    asm volatile("" ::: "memory");
+    unsigned int seq2 = 0;
+    if (pf_read_dentry_seq(dentry, &seq2) < 0 || seq1 != seq2) {
+        pf_stat_inc(PF_STAT_BYPASS);
+        return true;
+    }
+
+    pf_stat_inc(PF_STAT_LOOKUP);
+    if (bpf_map_lookup_elem(&pf_names, &k)) {
+        pf_stat_inc(PF_STAT_HIT);
+        return true;
+    }
+
+    pf_stat_inc(PF_STAT_DROP);
+    return false;
 }
 
 static __always_inline void bpf_submit_event(struct event *e)
@@ -175,7 +321,10 @@ static __always_inline void bpf_submit_event(struct event *e)
     if (plen == EVENT_MAX_PAYLOAD) {
         out_sz = EVENT_HDR_SIZE + EVENT_MAX_PAYLOAD;
     }
-    bpf_ringbuf_output(&events, e, out_sz, 0);
+    pf_stat_inc(PF_STAT_RB_OUTPUT);
+    if (bpf_ringbuf_output(&events, e, out_sz, 0) != 0) {
+        pf_stat_inc(PF_STAT_RB_FAIL);
+    }
 }
 
 // Generation of a process keyed by tgid: use the thread group leader's
@@ -521,7 +670,19 @@ static __always_inline int emit_file_event(struct file *file, int flag)
     }
 
     struct root_cfg *cfg = NULL;
-    struct event *e = bpf_acquire_event(t, &cfg);
+    if (!bpf_is_target_task(t, &cfg)) {
+        return 0;
+    }
+
+    struct vfsmount *f_mnt = NULL;
+    struct dentry *f_dentry = NULL;
+    bpf_core_read(&f_mnt, sizeof(f_mnt), &file->f_path.mnt);
+    bpf_core_read(&f_dentry, sizeof(f_dentry), &file->f_path.dentry);
+    if (!pf_should_emit(f_mnt, f_dentry, cfg)) {
+        return 0;
+    }
+
+    struct event *e = bpf_acquire_scratch();
     if (!e) {
         return 0;
     }
@@ -529,9 +690,6 @@ static __always_inline int emit_file_event(struct file *file, int flag)
     e->flag = flag;
     fill_task_common(e, t);
     bpf_core_read(&e->i_ino, sizeof(e->i_ino), &inode->i_ino);
-
-    struct vfsmount *f_mnt = BPF_CORE_READ(file, f_path.mnt);
-    struct dentry *f_dentry = BPF_CORE_READ(file, f_path.dentry);
 
     __u16 data_len = 0;
     __u8 status = walk_path_reverse(f_mnt, f_dentry,
@@ -590,7 +748,14 @@ static __always_inline int emit_path_event(const struct path *path,
     }
 
     struct root_cfg *cfg = NULL;
-    struct event *e = bpf_acquire_event(t, &cfg);
+    if (!bpf_is_target_task(t, &cfg)) {
+        return 0;
+    }
+    if (!pf_should_emit(mnt, dentry, cfg)) {
+        return 0;
+    }
+
+    struct event *e = bpf_acquire_scratch();
     if (!e) {
         return 0;
     }

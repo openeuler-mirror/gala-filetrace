@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <memory>
 #include <mutex>
 #include <queue>
 #include <string>
@@ -18,7 +19,12 @@ struct Response;
 class Server;
 } // namespace httplib
 
+class KernelPrefilter;
 class PrometheusExporter;
+
+namespace prometheus {
+class Collectable;
+} // namespace prometheus
 
 using json = nlohmann::json;
 
@@ -26,8 +32,12 @@ static constexpr unsigned int PID_MAX_LIMIT = 4194304;
 class PostData {
     public:
         PostData();
-        PostData(int exec_map_fd, const std::string& configFile, bool verbose = false, const std::string& monitorFilePath = "");
+        PostData(int exec_map_fd, const std::string& configFile,
+                 bool verbose = false, const std::string& monitorFilePath = "",
+                 KernelPrefilter *prefilter = nullptr,
+                 std::shared_ptr<prometheus::Collectable> prefilter_collector = nullptr);
         ~PostData();
+        void set_prefilter(KernelPrefilter *pf) { prefilter_ptr = pf; }
         static std::string sanitize_utf8(const std::string &s);
         static int WriteCallback(void* contents, size_t size, size_t nmemb, void* userp);
         //config items
@@ -51,6 +61,7 @@ class PostData {
         PrometheusExporter *exporter_ptr = nullptr;
         int port = 0;
         bool publish = false; // default is false
+        bool kernel_prefilter = false;
         json config_json_obj;
         int http_connect_init();
         // Single entry point: validate once before dispatching any event effects.
@@ -114,6 +125,7 @@ class PostData {
         int send(struct event e, const std::string &reported_path,
                  const std::string &old_path);
         void print_event(const struct event *event);
+        std::vector<std::string> build_prefilter_paths(const std::vector<std::string> &paths) const;
         void publish_worker_loop();
         // Stops and joins the HTTP and publisher workers. Used by the
         // destructor and by the constructor's exception handler: a partially
@@ -161,5 +173,8 @@ class PostData {
         HttpServerState http_state_ = HttpServerState::Idle;
         httplib::Server *http_server_ = nullptr;
         std::thread http_server_thread_;
+
+        KernelPrefilter *prefilter_ptr = nullptr;
+        std::shared_ptr<prometheus::Collectable> prefilter_collector_;
 };
 #endif

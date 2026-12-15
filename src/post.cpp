@@ -2,6 +2,7 @@
 #include "event_path.hpp"
 #include "exporter.hpp"
 #include "logger.hpp"
+#include "prefilter.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -59,11 +60,13 @@ struct ReloadableConfig {
     std::vector<std::string> skip_processes;
     std::string log_level;
     Logger::Level parsed_level = Logger::INFO;
+    bool kernel_prefilter = false;
 };
 
 bool is_reloadable_key(const std::string &key)
 {
-    return key == "config_list" || key == "skip_processes_list" || key == "log_level";
+    return key == "config_list" || key == "skip_processes_list" ||
+           key == "log_level" || key == "kernel_prefilter";
 }
 
 } // namespace
@@ -122,15 +125,20 @@ std::string PostData::sanitize_utf8(const std::string &s) {
     return out;
 }
 
-PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verbose, const std::string& monitor_file_path)
+PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verbose,
+                   const std::string& monitor_file_path, KernelPrefilter *prefilter,
+                   std::shared_ptr<prometheus::Collectable> prefilter_collector)
     :  config_json(configFile),
         verbose(verbose),
         monitor_file_path(monitor_file_path),
         max_dir_level(4),
         exporter_ptr(nullptr),
         publish(false),
+        kernel_prefilter(false),
         exec_map_fd(exec_map_fd_arg),
-        max_publish_queue_size(10000)
+        max_publish_queue_size(10000),
+        prefilter_ptr(prefilter),
+        prefilter_collector_(std::move(prefilter_collector))
 {
     std::cout << "Initializing PostData!" << std::endl;
     if(configFile.empty()) {
@@ -173,6 +181,19 @@ PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verb
     // joinable thread member would call std::terminate() while unwinding, and
     // the exporter owns its own worker thread.
     try {
+        if (prefilter_ptr != nullptr) {
+            const auto prep = prefilter_ptr->prepare_update(
+                build_prefilter_paths(conf_list), kernel_prefilter);
+            if (!prep) {
+                LOG_ERROR("Kernel prefilter failed to prepare initial key set "
+                          "and could not be confirmed disabled.");
+                prefilter_ptr->abort_update(prep);
+                throw std::runtime_error(
+                    "Kernel prefilter failed to prepare the initial key set "
+                    "and could not be confirmed disabled");
+            }
+            prefilter_ptr->commit_cleanup(prep);
+        }
         exporter_start();
         if(publish) {
             // Keep the thread joinable: the destructor stops the server and
@@ -190,8 +211,13 @@ PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verb
             curl_global_cleanup();
             curl_global_inited = false;
         }
+        if (exporter_ptr != nullptr && prefilter_collector_ != nullptr) {
+            exporter_ptr->unregister_collectable(prefilter_collector_);
+        }
         delete exporter_ptr;
         exporter_ptr = nullptr;
+        prefilter_collector_.reset();
+        prefilter_ptr = nullptr;
         throw;
     }
 }
@@ -249,8 +275,28 @@ PostData::~PostData()
         curl_global_inited = false;
     }
     this->exec_map_fd = -1;
+    if (this->exporter_ptr != nullptr && prefilter_collector_ != nullptr) {
+        this->exporter_ptr->unregister_collectable(prefilter_collector_);
+    }
     delete this->exporter_ptr;
+    this->exporter_ptr = nullptr;
+    prefilter_collector_.reset();
+    prefilter_ptr = nullptr;
     return;
+}
+
+// Builds the path list whose basenames populate BPF pf_names.
+// pf_should_emit() only filters single-path hooks (emit_file_event and
+// emit_path_event); handle_rename() and enter_unlinkat() bypass kernel
+// prefiltering unconditionally so rename old/new path matching stays exact.
+std::vector<std::string> PostData::build_prefilter_paths(
+    const std::vector<std::string> &paths) const
+{
+    std::vector<std::string> effective = paths;
+    if (verbose && !monitor_file_path.empty()) {
+        effective.push_back(monitor_file_path);
+    }
+    return effective;
 }
 
 int PostData::WriteCallback(void* contents, size_t size, size_t nmemb, void* userp) {
@@ -346,6 +392,12 @@ int PostData::load_config(const std::string& configFile)
         skip_processes = config_json_obj["skip_processes_list"].get<std::vector<std::string>>();
 
         publish = config_json_obj.value("publish", false); 
+        if (config_json_obj.contains("kernel_prefilter") &&
+            !config_json_obj["kernel_prefilter"].is_boolean()) {
+            LOG_ERROR("Invalid 'kernel_prefilter': must be a boolean.");
+            return -1;
+        }
+        kernel_prefilter = config_json_obj.value("kernel_prefilter", false);
         cache_data = config_json_obj.value("cache_data", false);
         server = config_json_obj.value("server", "0.0.0.0");
         if (!is_valid_ip(server)) {
@@ -403,6 +455,7 @@ int PostData::load_config(const std::string& configFile)
         LOG_INFO("domain_name: " + domain_name);
         LOG_INFO("cluster_id: " + cluster_id);
         LOG_INFO("publish: " + std::string(publish ? "true" : "false"));
+        LOG_INFO("kernel_prefilter: " + std::string(kernel_prefilter ? "true" : "false"));
         return 0;
     } catch (json::parse_error& e) {
         LOG_ERROR("JSON parse error: " + std::string(e.what()));
@@ -430,6 +483,7 @@ int PostData::reload_config(const std::string &configFile)
     size_t conf_count = 0;
     size_t skip_count = 0;
     std::string active_log_level;
+    bool active_kernel_prefilter = false;
     {
         // Serialize disk read + apply with update_config()'s mutate + write-back
         // so a concurrent HTTP update cannot be overwritten by a stale read,
@@ -506,6 +560,13 @@ int PostData::reload_config(const std::string &configFile)
             return -1;
         }
 
+        if (new_cfg.contains("kernel_prefilter") &&
+            !new_cfg["kernel_prefilter"].is_boolean()) {
+            LOG_ERROR("Reload rejected: 'kernel_prefilter' must be a boolean.");
+            return -1;
+        }
+        parsed.kernel_prefilter = new_cfg.value("kernel_prefilter", false);
+
         if (config_json_obj.is_object()) {
             for (const auto &entry : new_cfg.items()) {
                 if (is_reloadable_key(entry.key())) {
@@ -527,15 +588,30 @@ int PostData::reload_config(const std::string &configFile)
         }
 
         new_cfg["config_list"] = parsed.conf_list;
+        KernelPrefilter::PreparedUpdate prefilter_prep;
+        if (prefilter_ptr != nullptr) {
+            prefilter_prep = prefilter_ptr->prepare_update(
+                build_prefilter_paths(parsed.conf_list), parsed.kernel_prefilter);
+            if (!prefilter_prep) {
+                LOG_ERROR("Reload rejected: kernel prefilter failed to prepare new key set "
+                          "and could not be confirmed disabled.");
+                return -1;
+            }
+        }
         {
             std::lock_guard<std::mutex> lk(config_mutex);
             conf_list = std::move(parsed.conf_list);
             skip_processes = std::move(parsed.skip_processes);
             log_level = std::move(parsed.log_level);
+            kernel_prefilter = parsed.kernel_prefilter;
             config_json_obj = std::move(new_cfg);
             conf_count = conf_list.size();
             skip_count = skip_processes.size();
             active_log_level = log_level;
+            active_kernel_prefilter = kernel_prefilter;
+        }
+        if (prefilter_ptr != nullptr) {
+            prefilter_ptr->commit_cleanup(prefilter_prep);
         }
         Logger::set_level(active_log_level);
     }
@@ -554,7 +630,8 @@ int PostData::reload_config(const std::string &configFile)
     LOG_INFO("Configuration reloaded from " + configFile +
              ": config_list=" + std::to_string(conf_count) +
              ", skip_processes=" + std::to_string(skip_count) +
-             ", log_level=" + active_log_level);
+             ", log_level=" + active_log_level +
+             ", kernel_prefilter=" + std::string(active_kernel_prefilter ? "true" : "false"));
     return 0;
 }
 
@@ -1358,10 +1435,12 @@ PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::st
 
     std::vector<std::string> candidate;
     json candidate_json;
+    bool want_pf = false;
     {
         std::lock_guard<std::mutex> lk(config_mutex);
         candidate = conf_list;
         candidate_json = config_json_obj;
+        want_pf = kernel_prefilter;
     }
     if (action == "add") {
         // Keep conf_list a set, but still persist below so a retried add can
@@ -1404,6 +1483,22 @@ PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::st
     candidate_json["config_list"] = candidate;
     const std::string serialized = candidate_json.dump(4) + "\n";
 
+    KernelPrefilter::PreparedUpdate prefilter_prep;
+    if (prefilter_ptr != nullptr) {
+        prefilter_prep = prefilter_ptr->prepare_update(
+            build_prefilter_paths(candidate), want_pf);
+        if (!prefilter_prep) {
+            LOG_ERROR("Config update rejected: kernel prefilter failed to prepare new key set "
+                      "and could not be confirmed disabled.");
+            return ConfigUpdateStatus::PersistenceError;
+        }
+    }
+    auto abort_prefilter = [&]() {
+        if (prefilter_ptr != nullptr) {
+            prefilter_ptr->abort_update(prefilter_prep);
+        }
+    };
+
     struct stat orig_st{};
     const bool has_orig_stat = (stat(config_json.c_str(), &orig_st) == 0);
 
@@ -1413,6 +1508,7 @@ PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::st
     const int fd = mkstemp(tmpl_buf.data());
     if (fd < 0) {
         LOG_ERROR("Could not create temporary config file for: " + config_json);
+        abort_prefilter();
         return ConfigUpdateStatus::PersistenceError;
     }
     const std::string tmp_path(tmpl_buf.data());
@@ -1421,6 +1517,7 @@ PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::st
             LOG_ERROR("Failed to preserve config file permissions on: " + tmp_path);
             close(fd);
             unlink(tmp_path.c_str());
+            abort_prefilter();
             return ConfigUpdateStatus::PersistenceError;
         }
         if (fchown(fd, orig_st.st_uid, orig_st.st_gid) != 0) {
@@ -1455,11 +1552,13 @@ PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::st
     if (!write_ok || !sync_ok || !close_ok) {
         LOG_ERROR("Failed to write or sync config file: " + tmp_path);
         unlink(tmp_path.c_str());
+        abort_prefilter();
         return ConfigUpdateStatus::PersistenceError;
     }
     if (std::rename(tmp_path.c_str(), config_json.c_str()) != 0) {
         LOG_ERROR("Failed to rename " + tmp_path + " to " + config_json);
         unlink(tmp_path.c_str());
+        abort_prefilter();
         return ConfigUpdateStatus::PersistenceError;
     }
     const auto slash_pos = config_json.find_last_of('/');
@@ -1483,6 +1582,9 @@ PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::st
         std::lock_guard<std::mutex> lk(config_mutex);
         conf_list = std::move(candidate);
         config_json_obj = std::move(candidate_json);
+    }
+    if (prefilter_ptr != nullptr) {
+        prefilter_ptr->commit_cleanup(prefilter_prep);
     }
     LOG_INFO("Configuration updated successfully.");
     return ConfigUpdateStatus::Ok;
@@ -1727,5 +1829,8 @@ bool PostData::exporter_start()
         "File access events",
         {}
     );
+    if (prefilter_collector_ != nullptr) {
+        exporter_ptr->register_collectable(prefilter_collector_);
+    }
     return true;
 }
