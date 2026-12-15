@@ -132,4 +132,103 @@ kill -INT "$FT_PID"
 wait "$FT_PID"
 FT_PID=""
 
+echo "=== 7. Kernel prefilter E2E (63/64/65/255-byte basenames) ==="
+PF_WATCHDIR="$TMPDIR/pf_watch"
+mkdir -p "$PF_WATCHDIR"
+B63="a$(printf 'x%.0s' $(seq 1 61))1"
+B64="b$(printf 'x%.0s' $(seq 1 62))2"
+B65="c$(printf 'x%.0s' $(seq 1 63))3"
+B255="d$(printf 'x%.0s' $(seq 1 253))4"
+UNWATCHED="u$(printf 'y%.0s' $(seq 1 30))9"
+
+cat > "$TMPDIR/cfg_pf.json" <<JSON
+{
+  "log_level": "info",
+  "log_file": "$TMPDIR/filetrace_pf.log",
+  "log_size": 100,
+  "host_id": "e2e-host",
+  "domain_name": "e2e-zone",
+  "cluster_id": "e2e-cluster",
+  "skip_processes_list": ["systemd", "kthreadd"],
+  "config_list": ["$PF_WATCHDIR/$B63", "$PF_WATCHDIR/$B64", "$PF_WATCHDIR/$B65", "$PF_WATCHDIR/$B255"],
+  "kernel_prefilter": true,
+  "publish": true,
+  "ragdoll_api": "http://127.0.0.1:18099/conftrace/data",
+  "server": "127.0.0.1",
+  "port": $HTTP_PORT,
+  "exporter_address": "127.0.0.1:$METRICS_PORT",
+  "cache_data": true,
+  "cache_timeout_seconds": 30,
+  "max_dir_level": 4,
+  "max_event_queue_size": 1000
+}
+JSON
+
+"$FILETRACE_BIN" -c "$TMPDIR/cfg_pf.json" >"$TMPDIR/stdout_pf.log" 2>"$TMPDIR/stderr_pf.log" &
+FT_PID=$!
+
+READY=0
+for _ in $(seq 1 40); do
+    if curl -sf "http://127.0.0.1:$HTTP_PORT/filetrace" >/dev/null 2>&1 \
+        && curl -sf "http://127.0.0.1:$METRICS_PORT/metrics" >/dev/null 2>&1; then
+        READY=1
+        break
+    fi
+    if ! kill -0 "$FT_PID" 2>/dev/null; then
+        break
+    fi
+    sleep 0.3
+done
+
+if [ "$READY" -ne 1 ]; then
+    echo "FAIL: prefilter filetrace HTTP/metrics endpoints did not become ready" >&2
+    cat "$TMPDIR/stderr_pf.log" >&2 || true
+    cat "$TMPDIR/filetrace_pf.log" >&2 || true
+    exit 1
+fi
+
+echo "pf63" > "$PF_WATCHDIR/$B63"
+echo "unwatched" > "$PF_WATCHDIR/$UNWATCHED"
+sleep 1
+
+PF_METRICS_SHORT="$(curl -sf "http://127.0.0.1:$METRICS_PORT/metrics")"
+echo "$PF_METRICS_SHORT" | grep -q '^filetrace_prefilter_enabled 1$'
+echo "$PF_METRICS_SHORT" | grep -q '^filetrace_prefilter_keys 4$'
+PF_HITS="$(echo "$PF_METRICS_SHORT" | awk '/^filetrace_prefilter_hit_total /{print int($2)}')"
+PF_DROPS="$(echo "$PF_METRICS_SHORT" | awk '/^filetrace_prefilter_drop_total /{print int($2)}')"
+PF_BYPASS_BEFORE="$(echo "$PF_METRICS_SHORT" | awk '/^filetrace_prefilter_bypass_total /{print int($2)}')"
+if [ "${PF_HITS:-0}" -lt 1 ] || [ "${PF_DROPS:-0}" -lt 1 ]; then
+    echo "FAIL: unexpected short-name prefilter metrics (hits=${PF_HITS:-0}, drops=${PF_DROPS:-0})" >&2
+    echo "$PF_METRICS_SHORT" | grep '^filetrace_prefilter_' >&2 || true
+    exit 1
+fi
+
+echo "pf64" > "$PF_WATCHDIR/$B64"
+echo "pf65" > "$PF_WATCHDIR/$B65"
+echo "pf255" > "$PF_WATCHDIR/$B255"
+sleep 1
+
+PF_EVENTS="$(curl -sf "http://127.0.0.1:$HTTP_PORT/monitor_file_status?count=50")"
+echo "$PF_EVENTS" | grep -q "$B63"
+echo "$PF_EVENTS" | grep -q "$B64"
+echo "$PF_EVENTS" | grep -q "$B65"
+echo "$PF_EVENTS" | grep -q "$B255"
+if echo "$PF_EVENTS" | grep -q "$UNWATCHED"; then
+    echo "FAIL: unwatched file appeared in prefilter events" >&2
+    exit 1
+fi
+
+PF_METRICS="$(curl -sf "http://127.0.0.1:$METRICS_PORT/metrics")"
+PF_BYPASS_AFTER="$(echo "$PF_METRICS" | awk '/^filetrace_prefilter_bypass_total /{print int($2)}')"
+PF_BYPASS_DELTA=$(( ${PF_BYPASS_AFTER:-0} - ${PF_BYPASS_BEFORE:-0} ))
+if [ "$PF_BYPASS_DELTA" -lt 3 ]; then
+    echo "FAIL: expected >=3 bypass events for 64/65/255-byte basenames (delta=$PF_BYPASS_DELTA)" >&2
+    echo "$PF_METRICS" | grep '^filetrace_prefilter_' >&2 || true
+    exit 1
+fi
+
+kill -INT "$FT_PID"
+wait "$FT_PID"
+FT_PID=""
+
 echo "PASS: E2E smoke test succeeded ($(uname -r), HTTP=$HTTP_PORT, METRICS=$METRICS_PORT)"

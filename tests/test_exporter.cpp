@@ -1,17 +1,25 @@
 // Keep every assert() active even when the project is built with -DNDEBUG;
 // otherwise these regression tests would pass while checking nothing.
 #undef NDEBUG
+#include <arpa/inet.h>
 #include <atomic>
 #include <cassert>
 #include <cstdlib>
+#include <exception>
 #include <iostream>
+#include <memory>
+#include <netinet/in.h>
 #include <string>
 #include <cstring>
 #include <ctime>
+#include <sys/socket.h>
 #include <thread>
 #include <chrono>
+#include <unistd.h>
 #include <vector>
+#include <httplib.h>
 #include "exporter.hpp"
+#include "bpf_prefilter_backend.hpp"
 #include "event_path.hpp"
 
 // Helper: build an event with the given fields
@@ -745,6 +753,267 @@ static void test_set_metrics_truncate_chmod_chown()
     std::cout << "  PASS: set_metrics for SYS_truncate/SYS_chmod/SYS_chown events" << std::endl;
 }
 
+// ---- Test: register_collectable with custom prometheus::Collectable ----
+static int allocate_free_port()
+{
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    assert(fd >= 0);
+    int opt = 1;
+    setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    assert(bind(fd, reinterpret_cast<struct sockaddr*>(&addr), sizeof(addr)) == 0);
+    socklen_t len = sizeof(addr);
+    assert(getsockname(fd, reinterpret_cast<struct sockaddr*>(&addr), &len) == 0);
+    int port = ntohs(addr.sin_port);
+    close(fd);
+    assert(port > 0);
+    return port;
+}
+
+static std::unique_ptr<PrometheusExporter> make_exporter_on_free_port(int &port_out,
+                                                                      int cache_timeout_seconds = 30)
+{
+    constexpr int kMaxAttempts = 5;
+    std::string last_error;
+    for (int attempt = 0; attempt < kMaxAttempts; ++attempt) {
+        const int port = allocate_free_port();
+        try {
+            auto exp = std::make_unique<PrometheusExporter>(
+                "127.0.0.1:" + std::to_string(port), cache_timeout_seconds);
+            port_out = port;
+            return exp;
+        } catch (const std::exception &ex) {
+            last_error = ex.what();
+        }
+    }
+    std::cerr << "Failed to bind PrometheusExporter after " << kMaxAttempts
+              << " attempts: " << last_error << std::endl;
+    assert(false && "PrometheusExporter failed to bind a free port");
+    return nullptr;
+}
+
+static std::string wait_until_metrics_ready(int port, const std::string &expected_substr = "")
+{
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(1, 0);
+    cli.set_read_timeout(1, 0);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    int last_status = -1;
+    std::string last_body;
+    while (std::chrono::steady_clock::now() < deadline) {
+        auto res = cli.Get("/metrics");
+        if (res) {
+            last_status = res->status;
+            last_body = res->body;
+            if (res->status == 200 &&
+                (expected_substr.empty() || res->body.find(expected_substr) != std::string::npos)) {
+                return res->body;
+            }
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+
+    std::cerr << "Timed out waiting for /metrics on 127.0.0.1:" << port
+              << " (last_status=" << last_status
+              << ", expected_substr=\"" << expected_substr << "\")" << std::endl;
+    assert(false && "PrometheusExporter /metrics endpoint not ready before deadline");
+    return last_body;
+}
+
+static void test_register_collectable()
+{
+    struct DummyCollectable : public prometheus::Collectable {
+        std::vector<prometheus::MetricFamily> Collect() const override
+        {
+            prometheus::MetricFamily fam;
+            fam.name = "filetrace_test_custom_gauge";
+            fam.help = "Dummy gauge from custom Collectable";
+            fam.type = prometheus::MetricType::Gauge;
+            prometheus::ClientMetric m;
+            m.gauge.value = 42.0;
+            fam.metric.push_back(std::move(m));
+            return {fam};
+        }
+    };
+
+    int port = 0;
+    auto exp = make_exporter_on_free_port(port, 30);
+    auto collector = std::make_shared<DummyCollectable>();
+    exp->register_collectable(collector);
+
+    {
+        const std::string body = wait_until_metrics_ready(port, "filetrace_test_custom_gauge 42");
+        assert(body.find("filetrace_test_custom_gauge 42") != std::string::npos);
+    }
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(3, 0);
+    cli.set_read_timeout(3, 0);
+
+    collector.reset();
+
+    {
+        auto res = cli.Get("/metrics");
+        assert(res && res->status == 200);
+        assert(res->body.find("filetrace_test_custom_gauge") == std::string::npos);
+    }
+
+    std::weak_ptr<prometheus::Collectable> expired;
+    {
+        auto temp = std::make_shared<DummyCollectable>();
+        expired = temp;
+    }
+    assert(expired.expired());
+    exp->register_collectable(expired);
+
+    {
+        auto res = cli.Get("/metrics");
+        assert(res && res->status == 200);
+        assert(res->body.find("filetrace_test_custom_gauge") == std::string::npos);
+    }
+
+    std::cout << "  PASS: register_collectable with custom Collectable" << std::endl;
+}
+
+static void test_unregister_collectable()
+{
+    struct DummyCollectable : public prometheus::Collectable {
+        std::vector<prometheus::MetricFamily> Collect() const override
+        {
+            prometheus::MetricFamily fam;
+            fam.name = "filetrace_test_unregister_gauge";
+            fam.help = "Gauge for unregister_collectable test";
+            fam.type = prometheus::MetricType::Gauge;
+            prometheus::ClientMetric m;
+            m.gauge.value = 7.0;
+            fam.metric.push_back(std::move(m));
+            return {fam};
+        }
+    };
+
+    int port = 0;
+    auto exp = make_exporter_on_free_port(port, 30);
+    auto collector = std::make_shared<DummyCollectable>();
+    exp->register_collectable(collector);
+
+    {
+        const std::string body = wait_until_metrics_ready(port, "filetrace_test_unregister_gauge 7");
+        assert(body.find("filetrace_test_unregister_gauge 7") != std::string::npos);
+    }
+
+    httplib::Client cli("127.0.0.1", port);
+    cli.set_connection_timeout(3, 0);
+    cli.set_read_timeout(3, 0);
+
+    exp->unregister_collectable(collector);
+    {
+        auto res = cli.Get("/metrics");
+        assert(res && res->status == 200);
+        assert(res->body.find("filetrace_test_unregister_gauge") == std::string::npos);
+    }
+
+    std::cout << "  PASS: unregister_collectable stops serving live collectable" << std::endl;
+}
+
+static void test_prefilter_collector_detach_and_concurrent_teardown()
+{
+    struct FakeBackend : public PrefilterBackend {
+        int insert(const pf_name_key &) override { return 0; }
+        int erase(const pf_name_key &) override { return 0; }
+        int set_enabled(bool) override { return 0; }
+    };
+
+    // 1. Direct detach: even if an in-flight caller retains a shared_ptr after
+    // KernelPrefilter is destroyed, Collect() returns empty without UAF.
+    {
+        FakeBackend backend;
+        auto prefilter = std::make_shared<KernelPrefilter>(backend);
+        const auto prep = prefilter->prepare_update({"/etc/hosts"}, true);
+        assert(prep);
+        prefilter->commit_cleanup(prep);
+
+        auto collector = std::make_shared<PrefilterMetricsCollector>(-1, prefilter);
+        std::shared_ptr<prometheus::Collectable> inflight = collector;
+
+        auto before = inflight->Collect();
+        assert(before.size() == 9);
+
+        collector->detach();
+        collector->detach(); // idempotent
+        collector.reset();
+        prefilter.reset();
+
+        auto after = inflight->Collect();
+        assert(after.empty());
+    }
+
+    {
+        FakeBackend backend;
+        auto prefilter = std::make_shared<KernelPrefilter>(backend);
+        const auto prep = prefilter->prepare_update({"/etc/hosts"}, true);
+        assert(prep);
+        prefilter->commit_cleanup(prep);
+
+        auto collector = std::make_shared<PrefilterMetricsCollector>(-1, prefilter);
+        assert(collector->Collect().size() == 9);
+
+        prefilter.reset();
+        assert(collector->Collect().empty());
+    }
+
+    {
+        FakeBackend backend;
+        auto prefilter = std::make_shared<KernelPrefilter>(backend);
+        const auto prep = prefilter->prepare_update({"/etc/passwd", "/etc/hosts"}, true);
+        assert(prep);
+        prefilter->commit_cleanup(prep);
+
+        auto collector = std::make_shared<PrefilterMetricsCollector>(-1, prefilter);
+        int port = 0;
+        auto exp = make_exporter_on_free_port(port, 30);
+        exp->register_collectable(collector);
+        wait_until_metrics_ready(port, "filetrace_prefilter_enabled");
+
+        std::atomic<bool> stop_scraping{false};
+        std::atomic<int> ok_scrapes{0};
+        std::thread scraper([&]() {
+            httplib::Client cli("127.0.0.1", port);
+            cli.set_connection_timeout(1, 0);
+            cli.set_read_timeout(1, 0);
+            while (!stop_scraping.load(std::memory_order_relaxed)) {
+                auto res = cli.Get("/metrics");
+                if (res && res->status == 200 &&
+                    res->body.find("filetrace_prefilter_enabled") != std::string::npos) {
+                    ok_scrapes.fetch_add(1, std::memory_order_relaxed);
+                }
+            }
+        });
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+        while (ok_scrapes.load(std::memory_order_relaxed) < 5 &&
+               std::chrono::steady_clock::now() < deadline) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+        assert(ok_scrapes.load(std::memory_order_relaxed) >= 5);
+
+        // Mirror production teardown order while scraper is actively hitting /metrics.
+        exp->unregister_collectable(collector);
+        exp.reset();
+        collector->detach();
+        collector.reset();
+        prefilter.reset();
+
+        stop_scraping.store(true, std::memory_order_relaxed);
+        scraper.join();
+    }
+
+    std::cout << "  PASS: PrefilterMetricsCollector detach and concurrent teardown" << std::endl;
+}
+
 int main()
 {
     std::cout << "Running PrometheusExporter unit tests..." << std::endl;
@@ -775,6 +1044,9 @@ int main()
     test_set_metrics_unknown_flag_else_branch();
     test_info_gauge_has_no_ts_label();
     test_set_metrics_truncate_chmod_chown();
+    test_register_collectable();
+    test_unregister_collectable();
+    test_prefilter_collector_detach_and_concurrent_teardown();
 
     std::cout << "All PrometheusExporter unit tests passed." << std::endl;
     return 0;

@@ -15,12 +15,14 @@
 #include <sys/stat.h>
 #include <sys/utsname.h>
 
+#include "bpf_prefilter_backend.hpp"
 #include "cli_config.hpp"
 #include "event_path.hpp"
 #include "filetrace_runtime.hpp"
 #include "filetrace.skel.h"
 #include "filetrace.h"
 #include "post.hpp"
+#include "prefilter.hpp"
 #include "stats.hpp"
 #include "tui.hpp"
 
@@ -33,7 +35,6 @@
 
 using namespace std;
 
-static struct filetrace_bpf *skel;
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format, va_list args)
 {
     (void)level;
@@ -140,10 +141,9 @@ static int attach_bpf_programs(struct filetrace_bpf *skel)
     return 0;
 }
 
-int main(int argc, char **argv)
+static int run_filetrace(int argc, char **argv)
 {
     int err;
-    struct ring_buffer *ringbuf = NULL;
     std::string config_file = "/etc/gala-filetrace/gala-filetrace.json";
     std::string file_path;
     bool verbose = false;
@@ -228,13 +228,27 @@ int main(int argc, char **argv)
 
     // Open the skeleton first so the tracer's TGID, mount namespace inode, and
     // root fd can be written to rodata before the BPF object is loaded.
-    skel = filetrace_bpf__open();
-    if (!skel)
+    struct ScopedBpfSkel {
+        struct filetrace_bpf *skel = nullptr;
+        void reset() noexcept {
+            if (skel) {
+                filetrace_bpf__destroy(skel);
+                skel = nullptr;
+            }
+        }
+        ~ScopedBpfSkel() {
+            reset();
+        }
+    } skel_guard;
+
+    skel_guard.skel = filetrace_bpf__open();
+    if (!skel_guard.skel)
     {
         std::cerr << "Failed to open eBPF skeleton!" << std::endl;
         std::cerr << "Error: " << strerror(errno) << std::endl;
         return errno;
     }
+    struct filetrace_bpf *const skel = skel_guard.skel;
     skel->rodata->self_tgid = static_cast<__u32>(getpid());
     skel->rodata->self_mnt_ns_inum = static_cast<__u32>(mnt_ns_st.st_ino);
     skel->rodata->init_root_fd = static_cast<__u32>(root_fd_guard.fd);
@@ -243,7 +257,6 @@ int main(int argc, char **argv)
     if (err)
     {
         std::cerr << "Failed to load eBPF skeleton: " << strerror(-err) << std::endl;
-        filetrace_bpf__destroy(skel);
         return err;
     }
 
@@ -256,7 +269,6 @@ int main(int argc, char **argv)
             int init_err_no = init_err ? static_cast<int>(-init_err) : errno;
             std::cerr << "Failed to attach init_sample_root probe: "
                       << strerror(init_err_no) << std::endl;
-            filetrace_bpf__destroy(skel);
             return 1;
         }
         (void)fcntl(root_fd_guard.fd, F_GETFD);
@@ -267,11 +279,26 @@ int main(int argc, char **argv)
         if (bpf_map_lookup_elem(bpf_map__fd(skel->maps.root_cfg_map), &key, &cfg) != 0 ||
             !cfg.initialized) {
             std::cerr << "Failed to initialize tracer root baseline (fail closed)." << std::endl;
-            filetrace_bpf__destroy(skel);
             return 1;
         }
     }
 
+    struct ScopedPrefilterCollector {
+        std::shared_ptr<PrefilterMetricsCollector> collector;
+        void reset() noexcept {
+            if (collector) {
+                collector->detach();
+                collector.reset();
+            }
+        }
+        ~ScopedPrefilterCollector() {
+            reset();
+        }
+    };
+
+    std::unique_ptr<BpfPrefilterBackend> prefilter_backend;
+    std::shared_ptr<KernelPrefilter> prefilter;
+    ScopedPrefilterCollector prefilter_collector;
     std::unique_ptr<PostData> postdata;
     std::unique_ptr<TraceStats> tui_stats;
     EventConsumer consumer = static_cast<PostData *>(nullptr);
@@ -283,14 +310,20 @@ int main(int argc, char **argv)
         }
         if (paths.empty()) {
             std::cerr << "No config_list entries; nothing to monitor." << std::endl;
-            filetrace_bpf__destroy(skel);
             return 1;
         }
         tui_stats = std::make_unique<TraceStats>(std::move(paths));
         consumer = tui_stats.get();
     } else {
+        prefilter_backend = std::make_unique<BpfPrefilterBackend>(
+            bpf_map__fd(skel->maps.pf_names),
+            bpf_map__fd(skel->maps.pf_enabled_map));
+        prefilter = std::make_shared<KernelPrefilter>(*prefilter_backend);
+        prefilter_collector.collector = std::make_shared<PrefilterMetricsCollector>(
+            bpf_map__fd(skel->maps.pf_stats), prefilter);
         postdata = std::make_unique<PostData>(bpf_map__fd(skel->maps.exec_map),
-                                              config_file, verbose, file_path);
+                                              config_file, verbose, file_path,
+                                              prefilter.get(), prefilter_collector.collector);
         consumer = postdata.get();
     }
 
@@ -298,19 +331,26 @@ int main(int argc, char **argv)
     err = attach_bpf_programs(skel);
     if (err)
     {
-        postdata.reset();
-        tui_stats.reset();
-        filetrace_bpf__destroy(skel);
         return err;
     }
-    ringbuf = ring_buffer__new(bpf_map__fd(skel->maps.events), filetrace_handle_event, &consumer, NULL);
-    if (!ringbuf) 
+    struct ScopedRingBuf {
+        struct ring_buffer *rb = nullptr;
+        void reset() noexcept {
+            if (rb) {
+                ring_buffer__free(rb);
+                rb = nullptr;
+            }
+        }
+        ~ScopedRingBuf() {
+            reset();
+        }
+    } ringbuf_guard;
+
+    ringbuf_guard.rb = ring_buffer__new(bpf_map__fd(skel->maps.events), filetrace_handle_event, &consumer, NULL);
+    if (!ringbuf_guard.rb)
     {
         err = -errno;
         std::cerr << "Error: " << strerror(errno) << std::endl;
-        postdata.reset();
-        tui_stats.reset();
-        filetrace_bpf__destroy(skel);
         return err;
     }
 
@@ -323,20 +363,46 @@ int main(int argc, char **argv)
         TuiOptions topts;
         topts.refresh_ms = refresh_ms;
         TuiApp tui(*tui_stats, topts);
-        filetrace_set_active_tui(&tui);
 
-        std::thread poller([ringbuf]() {
-            while (filetrace_is_running()) {
-                int rc = ring_buffer__poll(ringbuf, 100);
-                if (rc < 0 && rc != -EINTR) {
-                    std::cerr << "ring_buffer__poll error: " << strerror(-rc) << std::endl;
-                    filetrace_set_running(false);
-                    // stop the UI too: leaving it running would freeze on
-                    // stale data until the user quits
-                    TuiApp *active = filetrace_get_active_tui();
-                    if (active) {
-                        active->request_stop();
+        struct ScopedTuiSession {
+            std::thread poller;
+            explicit ScopedTuiSession(TuiApp *app) {
+                filetrace_set_active_tui(app);
+            }
+            ~ScopedTuiSession() {
+                filetrace_set_active_tui(nullptr);
+                filetrace_set_running(false);
+                if (poller.joinable()) {
+                    try {
+                        poller.join();
+                    } catch (...) {
+                        filetrace_set_running(false);
                     }
+                }
+            }
+        } tui_session(&tui);
+
+        struct ring_buffer *rb = ringbuf_guard.rb;
+        tui_session.poller = std::thread([rb]() {
+            try {
+                while (filetrace_is_running()) {
+                    int rc = ring_buffer__poll(rb, 100);
+                    if (rc < 0 && rc != -EINTR) {
+                        std::cerr << "ring_buffer__poll error: " << strerror(-rc) << std::endl;
+                        filetrace_set_running(false);
+                        // stop the UI too: leaving it running would freeze on
+                        // stale data until the user quits
+                        TuiApp *active = filetrace_get_active_tui();
+                        if (active) {
+                            active->request_stop();
+                        }
+                    }
+                }
+            } catch (...) {
+                filetrace_set_running(false);
+                TuiApp *active = filetrace_get_active_tui();
+                if (active) {
+                    active->request_stop();
                 }
             }
         });
@@ -347,39 +413,40 @@ int main(int argc, char **argv)
         if (filetrace_is_running()) {
             tui.run();                // blocks until the user quits
         }
-        filetrace_set_active_tui(nullptr);
-
-        filetrace_set_running(false);
-        poller.join();
-        ring_buffer__free(ringbuf);
-        filetrace_bpf__destroy(skel);
-        return 0;
-    }
-
-    // Poll the ring buffer for events
-    while (filetrace_is_running())
-    {
-        filetrace_process_pending_reload(postdata.get());
-        err = ring_buffer__poll(ringbuf, 100);
-        if (err == -EINTR) {
-            filetrace_process_pending_reload(postdata.get());
-            continue;
-        }
-        if (err < 0) {
-            std::cerr << "Error: " << strerror(errno) << "("<< errno <<")"<< std::endl;
-            break;
-        }
-    }
-    if (!filetrace_is_running()) {
-        // graceful signal shutdown, not a polling failure
         err = 0;
+    } else {
+        // Poll the ring buffer for events
+        while (filetrace_is_running())
+        {
+            filetrace_process_pending_reload(postdata.get());
+            err = ring_buffer__poll(ringbuf_guard.rb, 100);
+            if (err == -EINTR) {
+                filetrace_process_pending_reload(postdata.get());
+                continue;
+            }
+            if (err < 0) {
+                std::cerr << "Error: " << strerror(errno) << "("<< errno <<")"<< std::endl;
+                break;
+            }
+        }
+        if (!filetrace_is_running()) {
+            // graceful signal shutdown, not a polling failure
+            err = 0;
+        }
     }
 
-    if (ringbuf)
-    {
-        ring_buffer__free(ringbuf);
-    }
-    postdata.reset();
-    filetrace_bpf__destroy(skel);
     return err;
+}
+
+int main(int argc, char **argv)
+{
+    try {
+        return run_filetrace(argc, argv);
+    } catch (const std::exception &ex) {
+        std::cerr << "Fatal error: " << ex.what() << std::endl;
+        return 1;
+    } catch (...) {
+        std::cerr << "Fatal error: unknown exception" << std::endl;
+        return 1;
+    }
 }

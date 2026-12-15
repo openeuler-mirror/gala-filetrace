@@ -171,7 +171,7 @@ kill -HUP <pid>
 
 Hot reload behavior:
 
-- Only `config_list`, `skip_processes_list`, and `log_level` are reloaded at runtime.
+- Only `config_list`, `skip_processes_list`, `log_level`, and `kernel_prefilter` are reloaded at runtime.
 - Validation is atomic (all-or-nothing). If the file is unreadable, malformed, or any reloadable field is invalid, `filetrace` logs an `ERROR` and keeps the previous configuration active.
 - If startup-only fields (such as `port`, `log_file`, or `exporter_address`) also change on disk, `filetrace` logs a `WARN` noting that a restart is required and refreshes its in-memory config snapshot so subsequent HTTP API write-backs do not overwrite those edits.
 - In terminal UI mode (`-t`), `SIGHUP` still terminates the process so it exits cleanly when the terminal closes.
@@ -236,6 +236,7 @@ The default configuration file is `/etc/gala-filetrace/gala-filetrace.json`. Pas
 | `skip_processes_list` | array | None (**Required**) | Process names to ignore. May be an empty array `[]`. Supports `SIGHUP` hot reload |
 | `ragdoll_api` | string | None (**Required**) | Target URL for `gala-ragdoll`. Keep this key present even when `publish` is `false` |
 | `publish` | bool | `false` | Enables asynchronous event publishing to `gala-ragdoll` and starts the built-in HTTP server |
+| `kernel_prefilter` | bool | `false` | Enables kernel-side basename prefiltering in eBPF to drop non-matching events before ring buffer submission; active only in daemon exact-path mode (inactive in `-t` TUI directory-prefix mode). Supports `SIGHUP` hot reload |
 | `exporter_address` | string | `0.0.0.0:8080` | Prometheus exporter listen address. The default config file sets `0.0.0.0:9090`. Avoid port conflicts with `server:port` when `publish` is `true` |
 | `server` | string | `0.0.0.0` | HTTP API listen address. Must be a valid IPv4 address |
 | `port` | int | `8080` | HTTP API listen port. Valid range is `1` to `65535` |
@@ -255,6 +256,15 @@ With the default configuration file, scrape `http://<IP>:9090/metrics` (or the a
 - `file_access_total`: Counter for total matched file events.
 - `filetrace_info_record`: Gauge created after the first matched event. Its value is `pid`, and it carries `operation`, `cmd`, `pid`, `ppid`, `uid`, `gid`, `inode`, and `file` labels.
 - `filetrace_info_last_access_seconds`: Gauge that records the Unix timestamp of the latest access. It shares the same labels and the 4096-series cap with `filetrace_info_record`, and expired series are removed automatically.
+- `filetrace_prefilter_enabled`: Gauge indicating whether kernel-side basename prefiltering is active (`1`) or inactive/faulted (`0`).
+- `filetrace_prefilter_keys`: Gauge showing the number of basename keys currently installed in the kernel `pf_names` map.
+- `filetrace_prefilter_sync_errors_total`: Counter for total kernel prefilter map or toggle synchronization errors.
+- `filetrace_prefilter_lookup_total`: Counter for total kernel prefilter basename lookups.
+- `filetrace_prefilter_hit_total`: Counter for total kernel prefilter basename hits.
+- `filetrace_prefilter_drop_total`: Counter for total events dropped in kernel by the basename prefilter.
+- `filetrace_prefilter_bypass_total`: Counter for total events that bypassed kernel prefiltering.
+- `filetrace_ringbuf_output_total`: Counter for total BPF ring buffer output attempts (including failed attempts).
+- `filetrace_ringbuf_output_failed_total`: Counter for total BPF ring buffer submission failures.
 
 ## HTTP API reference
 

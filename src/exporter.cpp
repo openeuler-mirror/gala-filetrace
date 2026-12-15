@@ -23,6 +23,7 @@ PrometheusExporter::PrometheusExporter(const std::string& address, int cache_tim
 
 PrometheusExporter::~PrometheusExporter() {
     LOG_INFO("Destroying PrometheusExporter.");
+    exposer.reset();
     stop_cache_timeout_thread();
     LOG_INFO("PrometheusExporter destroyed.");
 }
@@ -52,6 +53,20 @@ prometheus::Counter& PrometheusExporter::add_counter(
 
 void PrometheusExporter::inc_counter(prometheus::Counter& counter, double v) {
     counter.Increment(v);
+}
+
+void PrometheusExporter::register_collectable(
+        std::weak_ptr<prometheus::Collectable> collectable) {
+    if (exposer) {
+        exposer->RegisterCollectable(std::move(collectable));
+    }
+}
+
+void PrometheusExporter::unregister_collectable(
+        const std::weak_ptr<prometheus::Collectable>& collectable) {
+    if (exposer) {
+        exposer->RemoveCollectable(collectable);
+    }
 }
 
 prometheus::Gauge& PrometheusExporter::add_gauge(

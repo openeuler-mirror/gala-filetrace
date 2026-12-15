@@ -12,6 +12,7 @@
 #include <functional>
 #include <ctime>
 
+#include <prometheus/collectable.h>
 #include <prometheus/registry.h>
 #include <prometheus/exposer.h>
 #include <prometheus/counter.h>
@@ -42,6 +43,8 @@ public:
                                         const std::map<std::string, std::string>& labels = {});
 
     void inc_counter(prometheus::Counter& counter, double v = 1.0);
+    void register_collectable(std::weak_ptr<prometheus::Collectable> collectable);
+    void unregister_collectable(const std::weak_ptr<prometheus::Collectable>& collectable);
     std::shared_ptr<prometheus::Registry> registry;
     void set_metrics(struct event& e, const std::string& reported_file = std::string());
     prometheus::Counter* file_access_counter = nullptr;

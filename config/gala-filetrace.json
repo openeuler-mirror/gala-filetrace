@@ -19,6 +19,7 @@
   ],
   "config_list":["/etc/hosts"],
   "publish": false,
+  "kernel_prefilter": false,
   "ragdoll_api": "http://localhost:8080/conftrace/data",
   "server": "0.0.0.0",
   "port": 8080,
