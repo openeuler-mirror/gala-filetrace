@@ -25,6 +25,19 @@ PROJ_CXXFLAGS := -std=c++17 -Wall -Wextra -Wunused -Werror
 PROJ_CXXFLAGS += -Wno-deprecated-declarations
 PROJ_CXXFLAGS += -g0 -fno-asynchronous-unwind-tables
 PROJ_CXXFLAGS += -ferror-limit=5
+# Match ABI-affecting compile definitions of a shared libcpp-httplib.so (e.g.
+# CPPHTTPLIB_OPENSSL_SUPPORT changes httplib::Response/Client/Server layout).
+HTTPLIB_CMAKE := $(firstword $(wildcard /usr/lib64/cmake/httplib/httplibTargets.cmake /usr/lib/cmake/httplib/httplibTargets.cmake /usr/local/lib64/cmake/httplib/httplibTargets.cmake))
+ifneq ($(HTTPLIB_CMAKE),)
+    HTTPLIB_ABI_DEFS := $(shell \
+        defs=""; \
+        if grep -qE 'BOOL:(TRUE|ON)>:CPPHTTPLIB_OPENSSL_SUPPORT' "$(HTTPLIB_CMAKE)" && [ -f /usr/include/openssl/ssl.h ]; then defs="$$defs -DCPPHTTPLIB_OPENSSL_SUPPORT"; fi; \
+        if grep -qE 'BOOL:(TRUE|ON)>:CPPHTTPLIB_ZLIB_SUPPORT' "$(HTTPLIB_CMAKE)" && [ -f /usr/include/zlib.h ]; then defs="$$defs -DCPPHTTPLIB_ZLIB_SUPPORT"; fi; \
+        if grep -qE 'BOOL:(TRUE|ON)>:CPPHTTPLIB_BROTLI_SUPPORT' "$(HTTPLIB_CMAKE)" && [ -f /usr/include/brotli/decode.h ]; then defs="$$defs -DCPPHTTPLIB_BROTLI_SUPPORT"; fi; \
+        if grep -qE 'BOOL:(TRUE|ON)>:CPPHTTPLIB_USE_NON_BLOCKING_GETADDRINFO' "$(HTTPLIB_CMAKE)"; then defs="$$defs -DCPPHTTPLIB_USE_NON_BLOCKING_GETADDRINFO"; fi; \
+        echo "$$defs")
+    PROJ_CXXFLAGS += $(HTTPLIB_ABI_DEFS)
+endif
 ifeq ($(DEBUG),1)
     PROJ_CXXFLAGS += -DGALA_DEBUG
     BPF_CFLAGS += -DGALA_DEBUG

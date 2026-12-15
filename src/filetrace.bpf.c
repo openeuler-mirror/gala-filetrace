@@ -28,6 +28,11 @@ struct event_scratch {
     char verifier_pad[EVENT_PATH_PAD];
 };
 
+struct exec_audit_scratch {
+    struct exec_audit_t audit;
+    char verifier_pad[EVENT_PATH_PAD];
+};
+
 // Process info used to rebuild the process tree of an event. Entries are kept
 // after the process exits so a short-lived process (sh -c, cp, ...) can still
 // be resolved when user space consumes the event later; each entry carries the
@@ -56,6 +61,29 @@ struct {
     __type(value, struct event_scratch);
     __uint(max_entries, 1);
 } event_scratch_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_LRU_HASH);
+    __type(key, struct exec_key);
+    __type(value, struct exec_audit_t);
+    __uint(max_entries, 8192);
+} exec_audit_map SEC(".maps");
+
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+    __type(key, __u32);
+    __type(value, struct exec_audit_scratch);
+    __uint(max_entries, 1);
+} audit_scratch_map SEC(".maps");
+
+// Read-only zero template (never written) used to clear audit_scratch_map
+// completely without hitting BPF verifier memset/loop limits.
+struct {
+    __uint(type, BPF_MAP_TYPE_ARRAY);
+    __type(key, __u32);
+    __type(value, struct exec_audit_t);
+    __uint(max_entries, 1);
+} zero_audit_map SEC(".maps");
 
 // Define a ring buffer map for events
 struct {
@@ -363,6 +391,15 @@ static __always_inline unsigned long long current_start_boottime(struct task_str
     return task_start_boottime(t);
 }
 
+struct kuid_t___audit {
+    unsigned int val;
+} __attribute__((preserve_access_index));
+
+struct task_struct___audit {
+    struct kuid_t___audit loginuid;
+    unsigned int sessionid;
+} __attribute__((preserve_access_index));
+
 static __always_inline void fill_task_common(struct event *e, struct task_struct *t)
 {
     u64 uid_gid = bpf_get_current_uid_gid();
@@ -371,12 +408,41 @@ static __always_inline void fill_task_common(struct event *e, struct task_struct
 
     e->pid = bpf_get_current_pid_tgid() >> 32;
     e->start_time = current_start_boottime(t);
+    __u32 exec_id = 0;
+    if (bpf_core_read(&exec_id, sizeof(exec_id), &t->self_exec_id) == 0) {
+        e->exec_id = exec_id;
+    }
     bpf_get_current_comm(&e->cmd, sizeof(e->cmd));
+
+    e->loginuid = AUDIT_UID_UNSET;
+    e->sessionid = AUDIT_SID_UNSET;
+    struct task_struct___audit *ta = (struct task_struct___audit *)t;
+    if (bpf_core_field_exists(ta->loginuid.val)) {
+        __u32 val = 0;
+        if (bpf_core_read(&val, sizeof(val), &ta->loginuid.val) == 0) {
+            e->loginuid = val;
+        }
+    }
+    if (bpf_core_field_exists(ta->sessionid)) {
+        __u32 sid = 0;
+        if (bpf_core_read(&sid, sizeof(sid), &ta->sessionid) == 0) {
+            e->sessionid = sid;
+        }
+    }
+
+    struct signal_struct *sig = NULL;
+    if (bpf_core_read(&sig, sizeof(sig), &t->signal) == 0 && sig) {
+        struct tty_struct *tty = NULL;
+        if (bpf_core_read(&tty, sizeof(tty), &sig->tty) == 0 && tty) {
+            bpf_core_read_str(e->tty, sizeof(e->tty), &tty->name);
+        }
+    }
 
     struct task_struct *p = NULL;
     if (bpf_core_read(&p, sizeof(p), &t->real_parent) == 0 && p) {
         bpf_core_read(&e->ppid, sizeof(e->ppid), &p->tgid);
         bpf_core_read(&e->pcmd, sizeof(e->pcmd), &p->comm);
+        e->parent_start_time = task_start_boottime(p);
     }
 }
 
@@ -896,47 +962,132 @@ int renameat2(const struct trace_event_raw_sys_enter *ctx)
                          (__s32)ctx->args[2]);
 }
 
-// execve/sched_process_exec maintain process ancestry cache; intentionally
-// unfiltered by mount namespace so parent process attribution stays intact.
-SEC("tracepoint/syscalls/sys_enter_execve")
-int enter_execve(struct trace_event_raw_sys_enter *ctx)
-{
-    struct pinfo_t p = {};
-    unsigned int pid;
-    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    pid = pid_tgid >> 32;
-    struct task_struct *p_parent = NULL;
-    bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
-    if (p_parent) {
-        bpf_probe_read(&p.ppid, sizeof(p.ppid), &p_parent->tgid);
-        p.parent_start_time = task_start_boottime(p_parent);
-    }
-    p.start_time = current_start_boottime(t);
-
-    bpf_get_current_comm(&p.comm, sizeof(p.comm));
-    bpf_map_update_elem(&exec_map, &pid, &p, BPF_ANY);
-    return 0;
-}
-
+// sched_process_exec maintains the process ancestry cache (exec_map) and
+// per-exec-instance exe/cmdline snapshot (exec_audit_map); intentionally
+// unfiltered by mount namespace so parent attribution stays intact.
 SEC("tracepoint/sched/sched_process_exec")
 int sched_process_exec(struct trace_event_raw_sched_process_exec *ctx)
 {
-    struct pinfo_t p = {};
-    unsigned int pid;
     struct task_struct *t = (struct task_struct *)bpf_get_current_task();
-    unsigned long pid_tgid = bpf_get_current_pid_tgid();
-    pid = pid_tgid >> 32;
+    __u32 pid = bpf_get_current_pid_tgid() >> 32;
+    __u32 exec_id = 0;
+    bpf_core_read(&exec_id, sizeof(exec_id), &t->self_exec_id);
+    unsigned long long start_time = current_start_boottime(t);
+
+    struct pinfo_t p = {};
     struct task_struct *p_parent = NULL;
-    bpf_probe_read(&p_parent, sizeof(p_parent), &t->real_parent);
-    if (p_parent) {
-        bpf_probe_read(&p.ppid, sizeof(p.ppid), &p_parent->tgid);
+    if (bpf_core_read(&p_parent, sizeof(p_parent), &t->real_parent) == 0 && p_parent) {
+        bpf_core_read(&p.ppid, sizeof(p.ppid), &p_parent->tgid);
         p.parent_start_time = task_start_boottime(p_parent);
     }
-    p.start_time = current_start_boottime(t);
-
+    p.exec_id = exec_id;
+    p.start_time = start_time;
     bpf_get_current_comm(&p.comm, sizeof(p.comm));
     bpf_map_update_elem(&exec_map, &pid, &p, BPF_ANY);
+
+    __u32 scratch_key = 0;
+    struct exec_audit_scratch *sc = bpf_map_lookup_elem(&audit_scratch_map, &scratch_key);
+    struct exec_audit_t *zero = bpf_map_lookup_elem(&zero_audit_map, &scratch_key);
+    if (!sc || !zero) {
+        return 0;
+    }
+    if (bpf_probe_read_kernel(&sc->audit, sizeof(sc->audit), zero) < 0) {
+        return 0;
+    }
+
+    struct exec_audit_t *audit = &sc->audit;
+    audit->start_time = start_time;
+
+    struct mm_struct *mm = BPF_CORE_READ(t, mm);
+    if (mm) {
+        struct file *exe_file = BPF_CORE_READ(mm, exe_file);
+        struct fs_struct *fs = BPF_CORE_READ(t, fs);
+        if (exe_file && fs) {
+            struct vfsmount *exe_mnt = BPF_CORE_READ(exe_file, f_path.mnt);
+            struct dentry *exe_dentry = BPF_CORE_READ(exe_file, f_path.dentry);
+            struct vfsmount *root_mnt = BPF_CORE_READ(fs, root.mnt);
+            struct dentry *root_dentry = BPF_CORE_READ(fs, root.dentry);
+            if (exe_mnt && exe_dentry && root_mnt && root_dentry) {
+                __u16 exe_len = 0;
+                __u8 status = walk_path_reverse(exe_mnt, exe_dentry,
+                                                root_mnt, root_dentry,
+                                                audit->exe, &exe_len);
+                audit->exe_status = status;
+                audit->exe_len = (status == EVENT_PATH_OK) ? exe_len : 0;
+            }
+        }
+
+        unsigned long arg_start = BPF_CORE_READ(mm, arg_start);
+        unsigned long arg_end = BPF_CORE_READ(mm, arg_end);
+        if (arg_start != 0 && arg_end > arg_start) {
+            unsigned long raw_len = arg_end - arg_start;
+            __u32 copy_len = 0;
+            if (raw_len > PINFO_CMDLINE_CAP) {
+                audit->cmdline_truncated = 1;
+                copy_len = PINFO_CMDLINE_CAP;
+            } else {
+                copy_len = (__u32)raw_len;
+            }
+            barrier_var(copy_len);
+            if (copy_len > 0 && copy_len <= PINFO_CMDLINE_CAP) {
+                if (bpf_probe_read_user(audit->cmdline, copy_len, (const void *)arg_start) == 0) {
+                    audit->cmdline_len = (__u16)copy_len;
+                } else {
+                    audit->cmdline_truncated = 0;
+                }
+            }
+        }
+    }
+
+    struct exec_key key = {
+        .pid = pid,
+        .exec_id = exec_id,
+    };
+    bpf_map_update_elem(&exec_audit_map, &key, audit, BPF_ANY);
+    return 0;
+}
+
+SEC("tracepoint/sched/sched_process_fork")
+int sched_process_fork(struct trace_event_raw_sched_process_fork *ctx)
+{
+    __u32 parent_tgid = bpf_get_current_pid_tgid() >> 32;
+    __u32 child_pid = (__u32)ctx->child_pid;
+    if (child_pid == 0 || child_pid == parent_tgid) {
+        return 0;
+    }
+
+    struct task_struct *t = (struct task_struct *)bpf_get_current_task();
+    __u32 parent_exec_id = 0;
+    bpf_core_read(&parent_exec_id, sizeof(parent_exec_id), &t->self_exec_id);
+
+    struct exec_key parent_key = {
+        .pid = parent_tgid,
+        .exec_id = parent_exec_id,
+    };
+    struct exec_audit_t *parent_audit = bpf_map_lookup_elem(&exec_audit_map, &parent_key);
+    if (!parent_audit) {
+        return 0;
+    }
+
+    __u32 scratch_key = 0;
+    struct exec_audit_scratch *sc = bpf_map_lookup_elem(&audit_scratch_map, &scratch_key);
+    if (!sc) {
+        return 0;
+    }
+    if (bpf_probe_read_kernel(&sc->audit, sizeof(sc->audit), parent_audit) < 0) {
+        return 0;
+    }
+
+    sc->audit.start_time = 0;
+    sc->audit.is_fork = 1;
+    sc->audit.inherited_ppid = parent_tgid;
+    sc->audit.inherited_pstart = current_start_boottime(t);
+
+    struct exec_key child_key = {
+        .pid = child_pid,
+        .exec_id = parent_exec_id,
+    };
+    bpf_map_update_elem(&exec_audit_map, &child_key, &sc->audit, BPF_ANY);
     return 0;
 }
 

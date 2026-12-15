@@ -323,7 +323,8 @@ static int run_filetrace(int argc, char **argv)
             bpf_map__fd(skel->maps.pf_stats), prefilter);
         postdata = std::make_unique<PostData>(bpf_map__fd(skel->maps.exec_map),
                                               config_file, verbose, file_path,
-                                              prefilter.get(), prefilter_collector.collector);
+                                              prefilter.get(), prefilter_collector.collector,
+                                              bpf_map__fd(skel->maps.exec_audit_map));
         consumer = postdata.get();
     }
 
