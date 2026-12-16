@@ -13,6 +13,11 @@
 
 #define MAX_CMD_LEN 32
 
+#define AUDIT_UID_UNSET 0xFFFFFFFFU
+#define AUDIT_SID_UNSET 0xFFFFFFFFU
+#define EVENT_TTY_LEN 32
+#define PINFO_CMDLINE_CAP 512
+
 #define PF_NAME_LEN 64
 
 struct pf_name_key {
@@ -87,12 +92,17 @@ struct event {
     // user space tell this process apart from a later process that reuses
     // the same PID. 0 means unknown and disables generation validation.
     unsigned long long start_time;
+    unsigned long long parent_start_time;
+    unsigned int exec_id;
     char cmd[16];
     char pcmd[16];
     unsigned long i_ino;
     int flag;
     unsigned int uid;
     unsigned int gid;
+    unsigned int loginuid;
+    unsigned int sessionid;
+    char tty[EVENT_TTY_LEN];
     struct event_path_meta path;
     struct event_path_meta old_path;
     unsigned int payload_len;
@@ -104,16 +114,32 @@ struct event {
 //save parent process info
 struct pinfo_t {
     unsigned int ppid;      // parent pid
+    unsigned int exec_id;   // latest self_exec_id seen for this pid
     // Generation of this process and of its parent: user space compares the
     // former with the event's start_time to reject an entry left behind by a
     // process whose PID has since been recycled.
     unsigned long long start_time;
     unsigned long long parent_start_time;
     char comm[MAX_CMD_LEN]; //pid command
-    // No argv[] slots: the exec hooks only ever captured comm. A
-    // sched_process_exec entry (which has no argv in its tracepoint ctx)
-    // overwrites the sys_enter_execve one, and a 16-byte argv slot would
-    // truncate most real paths anyway, so any argument fields stayed empty.
+};
+
+struct exec_key {
+    unsigned int pid;
+    unsigned int exec_id;
+};
+
+struct exec_audit_t {
+    unsigned long long start_time;        // 0 when inherited via fork
+    unsigned long long inherited_pstart;  // parent start_boottime when is_fork == 1
+    unsigned int inherited_ppid;          // parent tgid when is_fork == 1
+    unsigned short exe_len;
+    unsigned short cmdline_len;
+    unsigned char exe_status;
+    unsigned char cmdline_truncated;
+    unsigned char is_fork;
+    unsigned char pad;
+    char exe[EVENT_PATH_CAP];
+    char cmdline[PINFO_CMDLINE_CAP];
 };
 
 enum syscall_flag {

@@ -61,12 +61,90 @@ struct ReloadableConfig {
     std::string log_level;
     Logger::Level parsed_level = Logger::INFO;
     bool kernel_prefilter = false;
+    bool expose_cmdline_in_http = false;
 };
 
 bool is_reloadable_key(const std::string &key)
 {
     return key == "config_list" || key == "skip_processes_list" ||
-           key == "log_level" || key == "kernel_prefilter";
+           key == "log_level" || key == "kernel_prefilter" ||
+           key == "expose_cmdline_in_http";
+}
+
+std::string read_proc_stat_at(int dirfd)
+{
+    const int fd = openat(dirfd, "stat", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::string();
+    }
+    char buf[4096];
+    size_t total = 0;
+    while (total < sizeof(buf)) {
+        const ssize_t n = read(fd, buf + total, sizeof(buf) - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    std::string line(buf, total);
+    const size_t nl = line.find('\n');
+    if (nl != std::string::npos) {
+        line.resize(nl);
+    }
+    return line;
+}
+
+std::string read_proc_exe_at(int dirfd)
+{
+    char link_buf[4096];
+    const ssize_t n = readlinkat(dirfd, "exe", link_buf, sizeof(link_buf) - 1);
+    if (n <= 0) {
+        return std::string();
+    }
+    return std::string(link_buf, static_cast<size_t>(n));
+}
+
+std::string read_proc_cmdline_raw_at(int dirfd, bool *truncated)
+{
+    if (truncated != nullptr) {
+        *truncated = false;
+    }
+    const int fd = openat(dirfd, "cmdline", O_RDONLY | O_CLOEXEC);
+    if (fd < 0) {
+        return std::string();
+    }
+    constexpr size_t kMaxProcCmdline = 4096;
+    std::string raw(kMaxProcCmdline + 1, '\0');
+    size_t total = 0;
+    while (total < kMaxProcCmdline + 1) {
+        const ssize_t n = read(fd, &raw[total], kMaxProcCmdline + 1 - total);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            break;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += static_cast<size_t>(n);
+    }
+    close(fd);
+    if (total > kMaxProcCmdline) {
+        if (truncated != nullptr) {
+            *truncated = true;
+        }
+        total = kMaxProcCmdline;
+    }
+    raw.resize(total);
+    return raw;
 }
 
 } // namespace
@@ -125,9 +203,211 @@ std::string PostData::sanitize_utf8(const std::string &s) {
     return out;
 }
 
+std::string PostData::normalize_tty_name(const char *raw, size_t max_len)
+{
+    if (raw == nullptr || max_len == 0) {
+        return std::string();
+    }
+    const size_t len = strnlen(raw, max_len);
+    if (len == 0) {
+        return std::string();
+    }
+    std::string name(raw, len);
+    if (name.size() > 3 && name.compare(0, 3, "pts") == 0) {
+        bool all_digits = true;
+        for (size_t i = 3; i < name.size(); ++i) {
+            if (name[i] < '0' || name[i] > '9') {
+                all_digits = false;
+                break;
+            }
+        }
+        if (all_digits) {
+            return "pts/" + name.substr(3);
+        }
+    }
+    return sanitize_utf8(name);
+}
+
+std::string PostData::format_cmdline_bytes(const char *buf, size_t len)
+{
+    if (buf == nullptr || len == 0) {
+        return std::string();
+    }
+    std::string out;
+    out.reserve(len);
+    size_t i = 0;
+    while (i < len) {
+        while (i < len && buf[i] == '\0') {
+            ++i;
+        }
+        size_t j = i;
+        while (j < len && buf[j] != '\0') {
+            ++j;
+        }
+        if (j > i) {
+            if (!out.empty()) {
+                out.push_back(' ');
+            }
+            out.append(buf + i, j - i);
+        }
+        i = j;
+    }
+    return sanitize_utf8(out);
+}
+
+std::string PostData::decode_exec_audit_exe(const struct exec_audit_t &audit)
+{
+    if (audit.exe_status != EVENT_PATH_OK || audit.exe_len > EVENT_PATH_CAP) {
+        return std::string();
+    }
+    std::string decoded;
+    if (!decode_reverse_components(audit.exe, audit.exe_len, decoded)) {
+        return std::string();
+    }
+    return sanitize_utf8(decoded);
+}
+
+void PostData::merge_truncated_cmdline(const std::string &bpf_raw,
+                                       const std::string &proc_raw,
+                                       bool proc_truncated,
+                                       std::string &out_cmdline,
+                                       bool &out_truncated)
+{
+    if (!bpf_raw.empty()) {
+        if (proc_raw.size() > bpf_raw.size() &&
+            std::memcmp(proc_raw.data(), bpf_raw.data(), bpf_raw.size()) == 0) {
+            std::string formatted = format_cmdline_bytes(proc_raw.data(), proc_raw.size());
+            if (!formatted.empty()) {
+                out_cmdline = std::move(formatted);
+                out_truncated = proc_truncated;
+                return;
+            }
+        }
+        if (out_cmdline.empty()) {
+            out_cmdline = format_cmdline_bytes(bpf_raw.data(), bpf_raw.size());
+        }
+        out_truncated = true;
+        return;
+    }
+
+    std::string formatted = format_cmdline_bytes(proc_raw.data(), proc_raw.size());
+    if (!formatted.empty()) {
+        out_cmdline = std::move(formatted);
+        out_truncated = proc_truncated;
+    }
+}
+
+AuditContext PostData::resolve_audit_context(const struct event &e)
+{
+    AuditContext ctx;
+    if (e.loginuid != AUDIT_UID_UNSET) {
+        ctx.loginuid = static_cast<long long>(e.loginuid);
+        unsigned int luid = e.loginuid;
+        ctx.loginuser = sanitize_utf8(get_username_by_uid(luid));
+    }
+    if (e.sessionid != AUDIT_SID_UNSET) {
+        ctx.sessionid = static_cast<long long>(e.sessionid);
+    }
+    ctx.tty = normalize_tty_name(e.tty, sizeof(e.tty));
+
+    std::string raw_bpf_cmd;
+    if (exec_audit_map_fd_ >= 0 && e.pid > 0) {
+        struct exec_key key{};
+        key.pid = e.pid;
+        key.exec_id = e.exec_id;
+        struct exec_audit_t audit{};
+        if (bpf_map_lookup_elem(exec_audit_map_fd_, &key, &audit) == 0) {
+            bool valid = false;
+            if (!audit.is_fork) {
+                valid = (e.start_time != 0 && audit.start_time != 0 &&
+                         audit.start_time == e.start_time);
+            } else {
+                valid = (e.parent_start_time != 0 &&
+                         audit.inherited_ppid == e.ppid &&
+                         audit.inherited_pstart == e.parent_start_time);
+            }
+            if (valid) {
+                ctx.exe = decode_exec_audit_exe(audit);
+                if (audit.cmdline_len > 0) {
+                    const size_t clen = std::min<size_t>(audit.cmdline_len, PINFO_CMDLINE_CAP);
+                    raw_bpf_cmd.assign(audit.cmdline, clen);
+                    ctx.cmdline = format_cmdline_bytes(raw_bpf_cmd.data(), raw_bpf_cmd.size());
+                    ctx.cmdline_truncated = (audit.cmdline_truncated != 0);
+                }
+            }
+        }
+    }
+
+    bool reexec_detected = false;
+    if ((ctx.exe.empty() || ctx.cmdline.empty() || ctx.cmdline_truncated) &&
+        exec_map_fd >= 0 && e.pid > 0 && e.start_time != 0 && e.exec_id != 0) {
+        struct pinfo_t pinfo{};
+        unsigned int pid = e.pid;
+        if (get_procinfo_by_pid_from_map(&pinfo, pid) == 0) {
+            if (pinfo.start_time == e.start_time &&
+                pinfo.exec_id != 0 && pinfo.exec_id != e.exec_id) {
+                reexec_detected = true;
+            }
+        }
+    }
+
+    if (!reexec_detected &&
+        (ctx.exe.empty() || ctx.cmdline.empty() || ctx.cmdline_truncated) &&
+        e.pid > 0 && e.pid <= PID_MAX_LIMIT) {
+        char proc_dir[64];
+        snprintf(proc_dir, sizeof(proc_dir), "/proc/%u", e.pid);
+        const int dirfd = open(proc_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        if (dirfd >= 0) {
+            struct ScopedDirFd {
+                int fd;
+                ~ScopedDirFd() {
+                    if (fd >= 0) {
+                        close(fd);
+                    }
+                }
+            } dir_guard{dirfd};
+
+            bool proc_gen_ok = true;
+            if (e.start_time != 0) {
+                proc_gen_ok = false;
+                std::string stat_line = read_proc_stat_at(dirfd);
+                if (!stat_line.empty()) {
+                    auto fields = split_stat_line(stat_line);
+                    if (fields.size() > 21) {
+                        try {
+                            unsigned long long proc_start = std::stoull(fields[21]);
+                            proc_gen_ok = (proc_start == nsec_to_ticks(e.start_time));
+                        } catch (const std::exception &) {
+                            proc_gen_ok = false;
+                        }
+                    }
+                }
+            }
+
+            if (proc_gen_ok) {
+                if (ctx.exe.empty()) {
+                    std::string proc_exe = read_proc_exe_at(dirfd);
+                    if (!proc_exe.empty()) {
+                        ctx.exe = sanitize_utf8(proc_exe);
+                    }
+                }
+                if (ctx.cmdline.empty() || ctx.cmdline_truncated) {
+                    bool proc_truncated = false;
+                    std::string proc_raw = read_proc_cmdline_raw_at(dirfd, &proc_truncated);
+                    merge_truncated_cmdline(raw_bpf_cmd, proc_raw, proc_truncated,
+                                            ctx.cmdline, ctx.cmdline_truncated);
+                }
+            }
+        }
+    }
+
+    return ctx;
+}
+
 PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verbose,
                    const std::string& monitor_file_path, KernelPrefilter *prefilter,
-                   std::shared_ptr<prometheus::Collectable> prefilter_collector)
+                   std::shared_ptr<prometheus::Collectable> prefilter_collector,
+                   int exec_audit_map_fd_arg)
     :  config_json(configFile),
         verbose(verbose),
         monitor_file_path(monitor_file_path),
@@ -135,7 +415,9 @@ PostData::PostData(int exec_map_fd_arg, const std::string& configFile, bool verb
         exporter_ptr(nullptr),
         publish(false),
         kernel_prefilter(false),
+        expose_cmdline_in_http(false),
         exec_map_fd(exec_map_fd_arg),
+        exec_audit_map_fd_(exec_audit_map_fd_arg),
         max_publish_queue_size(10000),
         prefilter_ptr(prefilter),
         prefilter_collector_(std::move(prefilter_collector))
@@ -275,6 +557,7 @@ PostData::~PostData()
         curl_global_inited = false;
     }
     this->exec_map_fd = -1;
+    this->exec_audit_map_fd_ = -1;
     if (this->exporter_ptr != nullptr && prefilter_collector_ != nullptr) {
         this->exporter_ptr->unregister_collectable(prefilter_collector_);
     }
@@ -398,6 +681,12 @@ int PostData::load_config(const std::string& configFile)
             return -1;
         }
         kernel_prefilter = config_json_obj.value("kernel_prefilter", false);
+        if (config_json_obj.contains("expose_cmdline_in_http") &&
+            !config_json_obj["expose_cmdline_in_http"].is_boolean()) {
+            LOG_ERROR("Invalid 'expose_cmdline_in_http': must be a boolean.");
+            return -1;
+        }
+        expose_cmdline_in_http = config_json_obj.value("expose_cmdline_in_http", false);
         cache_data = config_json_obj.value("cache_data", false);
         server = config_json_obj.value("server", "0.0.0.0");
         if (!is_valid_ip(server)) {
@@ -456,6 +745,7 @@ int PostData::load_config(const std::string& configFile)
         LOG_INFO("cluster_id: " + cluster_id);
         LOG_INFO("publish: " + std::string(publish ? "true" : "false"));
         LOG_INFO("kernel_prefilter: " + std::string(kernel_prefilter ? "true" : "false"));
+        LOG_INFO("expose_cmdline_in_http: " + std::string(expose_cmdline_in_http ? "true" : "false"));
         return 0;
     } catch (json::parse_error& e) {
         LOG_ERROR("JSON parse error: " + std::string(e.what()));
@@ -484,6 +774,7 @@ int PostData::reload_config(const std::string &configFile)
     size_t skip_count = 0;
     std::string active_log_level;
     bool active_kernel_prefilter = false;
+    bool active_expose_cmdline_in_http = false;
     {
         // Serialize disk read + apply with update_config()'s mutate + write-back
         // so a concurrent HTTP update cannot be overwritten by a stale read,
@@ -567,6 +858,13 @@ int PostData::reload_config(const std::string &configFile)
         }
         parsed.kernel_prefilter = new_cfg.value("kernel_prefilter", false);
 
+        if (new_cfg.contains("expose_cmdline_in_http") &&
+            !new_cfg["expose_cmdline_in_http"].is_boolean()) {
+            LOG_ERROR("Reload rejected: 'expose_cmdline_in_http' must be a boolean.");
+            return -1;
+        }
+        parsed.expose_cmdline_in_http = new_cfg.value("expose_cmdline_in_http", false);
+
         if (config_json_obj.is_object()) {
             for (const auto &entry : new_cfg.items()) {
                 if (is_reloadable_key(entry.key())) {
@@ -604,11 +902,13 @@ int PostData::reload_config(const std::string &configFile)
             skip_processes = std::move(parsed.skip_processes);
             log_level = std::move(parsed.log_level);
             kernel_prefilter = parsed.kernel_prefilter;
+            expose_cmdline_in_http = parsed.expose_cmdline_in_http;
             config_json_obj = std::move(new_cfg);
             conf_count = conf_list.size();
             skip_count = skip_processes.size();
             active_log_level = log_level;
             active_kernel_prefilter = kernel_prefilter;
+            active_expose_cmdline_in_http = expose_cmdline_in_http;
         }
         if (prefilter_ptr != nullptr) {
             prefilter_ptr->commit_cleanup(prefilter_prep);
@@ -631,7 +931,8 @@ int PostData::reload_config(const std::string &configFile)
              ": config_list=" + std::to_string(conf_count) +
              ", skip_processes=" + std::to_string(skip_count) +
              ", log_level=" + active_log_level +
-             ", kernel_prefilter=" + std::string(active_kernel_prefilter ? "true" : "false"));
+             ", kernel_prefilter=" + std::string(active_kernel_prefilter ? "true" : "false") +
+             ", expose_cmdline_in_http=" + std::string(active_expose_cmdline_in_http ? "true" : "false"));
     return 0;
 }
 
@@ -647,23 +948,25 @@ int PostData::process_event(struct event e)
               << event_primary_path(&e)
               << ", func: " << nr_map[e.flag] << std::endl;
     #endif
+    AuditContext audit = resolve_audit_context(e);
     if (verbose) {
-        print_event(&e);
+        print_event(&e, &audit);
         return 0;
     }
 
-    int result = send(e, match.reported_path, match.old_path);
+    int result = send(e, match.reported_path, match.old_path, &audit);
     // Cache accepted events even when publishing fails or is disabled.
-    cache_event(&e);
+    cache_event(&e, &audit);
     return result;
 }
 
 int PostData::send(struct event e, const std::string &reported_path,
-                   const std::string &old_path)
+                   const std::string &old_path,
+                   const AuditContext *audit_ctx)
 {
     LOG_DEBUG("Send event to Aops.");
     exporter_ptr->set_metrics(e, reported_path);
-    std::string data = convert_to_string_with_paths(e, &reported_path, &old_path);
+    std::string data = convert_to_string_with_paths(e, &reported_path, &old_path, audit_ctx);
     if (data.empty()) {
         LOG_ERROR("Failed to convert event to JSON string.");
         return 1;
@@ -796,8 +1099,10 @@ void PostData::publish_worker_loop()
     curl_easy_cleanup(curl);
 }
 
-void PostData::print_event(const struct event *event)
+void PostData::print_event(const struct event *event, const AuditContext *audit_ctx)
 {
+    AuditContext local_audit;
+    const AuditContext &audit = audit_ctx ? *audit_ctx : (local_audit = resolve_audit_context(*event));
     const std::string fullpath = get_full_path(event);
     const std::string oldpath = get_old_full_path(event);
     const char *syscall_name = (event->flag >= 0 && event->flag < SYS_NR_MAX)
@@ -806,12 +1111,26 @@ void PostData::print_event(const struct event *event)
     std::cout << "Event Details:" << std::endl;
     std::cout << "PID: " << event->pid << ", PPID: " << event->ppid << ", ";
     std::cout << "Command: " << cmd << ", ";
+    std::cout << "LoginUID: " << audit.loginuid << ", ";
+    std::cout << "LoginUser: " << audit.loginuser << ", ";
+    std::cout << "SessionID: " << audit.sessionid << ", ";
+    std::cout << "TTY: " << audit.tty << ", ";
+    std::cout << "Exe: " << audit.exe << ", ";
+    std::cout << "Cmdline: " << audit.cmdline << ", ";
+    std::cout << "CmdlineTruncated: " << (audit.cmdline_truncated ? "true" : "false") << ", ";
     std::cout << "Syscall: " << syscall_name << ", ";
     std::cout << "File: " << fullpath << ", ";
     std::cout << "Old File: " << oldpath << std::endl;
     LOG_DEBUG("Event Details: PID: " + std::to_string(event->pid) +
                  ", PPID: " + std::to_string(event->ppid) +
                  ", Command: " + cmd +
+                 ", LoginUID: " + std::to_string(audit.loginuid) +
+                 ", LoginUser: " + audit.loginuser +
+                 ", SessionID: " + std::to_string(audit.sessionid) +
+                 ", TTY: " + audit.tty +
+                 ", Exe: " + audit.exe +
+                 ", Cmdline: " + audit.cmdline +
+                 ", CmdlineTruncated: " + std::string(audit.cmdline_truncated ? "true" : "false") +
                  ", Syscall: " + std::string(syscall_name) +
                  ", File: " + fullpath +
                  ", Old File: " + oldpath);
@@ -851,7 +1170,7 @@ static void extract_legacy_dirs(const std::string &fullpath, std::string (&dirs)
     }
 }
 
-void PostData::cache_event(const struct event *event)
+void PostData::cache_event(const struct event *event, const AuditContext *audit_ctx)
 {
     LOG_DEBUG("Caching event for API access.");
     if(!cache_data) {
@@ -859,6 +1178,8 @@ void PostData::cache_event(const struct event *event)
         return;
     }
     try {
+        AuditContext local_audit;
+        const AuditContext &audit = audit_ctx ? *audit_ctx : (local_audit = resolve_audit_context(*event));
         json j;
         const std::string fullpath = get_full_path(event);
         const std::string oldpath = get_old_full_path(event);
@@ -866,6 +1187,20 @@ void PostData::cache_event(const struct event *event)
                                        ? nr_map[event->flag] : "unknown";
         j["pid"] = event->pid;
         j["ppid"] = event->ppid;
+        j["uid"] = event->uid;
+        j["gid"] = event->gid;
+        j["loginuid"] = audit.loginuid;
+        j["loginuser"] = audit.loginuser;
+        j["sessionid"] = audit.sessionid;
+        j["tty"] = audit.tty;
+        j["exe"] = audit.exe;
+        bool expose_cmdline = false;
+        {
+            std::lock_guard<std::mutex> lk(config_mutex);
+            expose_cmdline = expose_cmdline_in_http;
+        }
+        j["cmdline"] = expose_cmdline ? audit.cmdline : std::string();
+        j["cmdline_truncated"] = expose_cmdline ? audit.cmdline_truncated : false;
         j["cmd"] = sanitize_utf8(std::string(event->cmd, strnlen(event->cmd, sizeof(event->cmd))));
         j["flag"] = event->flag;
         j["syscall"] = std::string(syscall_name);
@@ -978,16 +1313,19 @@ void PostData::generate_proc_trace(unsigned int &pid, json &json_data,
 
 std::string PostData::convert_to_string(struct event &e)
 {
-    return convert_to_string_with_paths(e, nullptr, nullptr);
+    return convert_to_string_with_paths(e, nullptr, nullptr, nullptr);
 }
 
 std::string PostData::convert_to_string_with_paths(struct event &e,
                                                    const std::string *reported_path,
-                                                   const std::string *old_path)
+                                                   const std::string *old_path,
+                                                   const AuditContext *audit_ctx)
 {
     json json_data;
     std::string username = get_username_by_uid(e.uid);
     std::string groupname = get_groupname_by_gid(e.gid);
+    AuditContext local_audit;
+    const AuditContext &audit = audit_ctx ? *audit_ctx : (local_audit = resolve_audit_context(e));
     json_data["ptrace"] = json::array();
     generate_proc_trace(e.pid, json_data, e.start_time);
 
@@ -1020,10 +1358,18 @@ std::string PostData::convert_to_string_with_paths(struct event &e,
     }
     json_data["user"] = sanitize_utf8(username);
     json_data["group"] = sanitize_utf8(groupname);
+    json_data["loginuid"] = audit.loginuid;
+    json_data["loginuser"] = audit.loginuser;
+    json_data["sessionid"] = audit.sessionid;
+    json_data["tty"] = audit.tty;
+    json_data["exe"] = audit.exe;
+    json_data["cmdline"] = audit.cmdline;
+    json_data["cmdline_truncated"] = audit.cmdline_truncated;
     json_data["pid"] = e.pid;
     json_data["inode"] = e.i_ino;
     json_data["cmd"] = sanitize_utf8(std::string(e.cmd, strnlen(e.cmd, sizeof(e.cmd))));
-    json_data["loginip"] = sanitize_utf8(get_loginip_by_username(username));
+    const std::string &ip_user = !audit.loginuser.empty() ? audit.loginuser : username;
+    json_data["loginip"] = sanitize_utf8(get_loginip_by_username(ip_user, audit.tty));
     // Final safety net: configuration-derived strings (host_id, domain_name,
     // cluster_id) are outside this function's control. Never let a serialization
     // exception escape into the ring-buffer callback.
@@ -1377,23 +1723,48 @@ std::string PostData::get_reported_path(const struct event *event,
     }
 }
 
-std::string PostData::get_loginip_by_username(const std::string& username) 
+std::string PostData::get_loginip_by_username(const std::string &username,
+                                              const std::string &tty)
 {
     struct utmpx *up;
     std::string clientip = "127.0.0.1";
     if (username.empty()) {
-        return clientip; 
+        return clientip;
     }
+    std::string fallback_ip;
     setutxent();
     while ((up = getutxent()) != NULL) {
-        if (up->ut_type == USER_PROCESS &&
-            std::string(up->ut_user) == username &&
-            std::string(up->ut_host).find('.') != std::string::npos) { 
-            clientip = up->ut_host;
-            break; 
+        if (up->ut_type != USER_PROCESS) {
+            continue;
+        }
+        const std::string ut_user(up->ut_user, strnlen(up->ut_user, sizeof(up->ut_user)));
+        if (ut_user != username) {
+            continue;
+        }
+        const std::string ut_host(up->ut_host, strnlen(up->ut_host, sizeof(up->ut_host)));
+        if (ut_host.find('.') == std::string::npos &&
+            ut_host.find(':') == std::string::npos) {
+            continue;
+        }
+        if (!tty.empty()) {
+            const std::string ut_line(up->ut_line, strnlen(up->ut_line, sizeof(up->ut_line)));
+            if (ut_line == tty) {
+                clientip = ut_host;
+                fallback_ip.clear();
+                break;
+            }
+            if (fallback_ip.empty()) {
+                fallback_ip = ut_host;
+            }
+        } else {
+            clientip = ut_host;
+            break;
         }
     }
     endutxent();
+    if (!fallback_ip.empty()) {
+        return fallback_ip;
+    }
     return clientip;
 }
 PostData::ConfigUpdateStatus PostData::update_config_impl(const json &j, std::string *err_msg)

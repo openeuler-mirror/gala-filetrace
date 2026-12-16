@@ -3246,6 +3246,330 @@ int main()
         std::cout << "  PASS: PostData + KernelPrefilter integration unit tests" << std::endl;
     }
 
+    // =========================================================================
+    // Audit context helpers and enrichment (loginuid, loginuser, sessionid,
+    // tty, exe, cmdline)
+    // =========================================================================
+    {
+        // normalize_tty_name
+        assert(PostData::normalize_tty_name("pts0", 32) == "pts/0");
+        assert(PostData::normalize_tty_name("pts123", 32) == "pts/123");
+        assert(PostData::normalize_tty_name("pts/12", 32) == "pts/12");
+        assert(PostData::normalize_tty_name("tty1", 32) == "tty1");
+        assert(PostData::normalize_tty_name("ttyS0", 32) == "ttyS0");
+        assert(PostData::normalize_tty_name("", 32).empty());
+        assert(PostData::normalize_tty_name(nullptr, 32).empty());
+        assert(PostData::normalize_tty_name("pts0", 0).empty());
+        assert(PostData::normalize_tty_name("ptsfoo", 32) == "ptsfoo");
+        assert(PostData::normalize_tty_name("pts", 32) == "pts");
+        {
+            const char raw_no_nul[4] = {'p', 't', 's', '7'};
+            assert(PostData::normalize_tty_name(raw_no_nul, sizeof(raw_no_nul)) == "pts/7");
+        }
+
+        // format_cmdline_bytes
+        {
+            const char cmd1[] = "vim\0/etc/hosts\0";
+            assert(PostData::format_cmdline_bytes(cmd1, sizeof(cmd1) - 1) == "vim /etc/hosts");
+
+            const char cmd2[] = "\0\0echo\0\0hello\0world\0\0";
+            assert(PostData::format_cmdline_bytes(cmd2, sizeof(cmd2) - 1) == "echo hello world");
+
+            const char cmd_nuls[] = "\0\0\0";
+            assert(PostData::format_cmdline_bytes(cmd_nuls, sizeof(cmd_nuls) - 1).empty());
+            assert(PostData::format_cmdline_bytes(nullptr, 10).empty());
+            assert(PostData::format_cmdline_bytes("abc", 0).empty());
+
+            const char cmd_bad_utf8[] = {'c', 'a', 't', '\0', static_cast<char>(0xFF), 'x'};
+            assert(PostData::format_cmdline_bytes(cmd_bad_utf8, sizeof(cmd_bad_utf8)) ==
+                   "cat \xEF\xBF\xBDx");
+        }
+
+        // decode_exec_audit_exe
+        {
+            struct exec_audit_t au{};
+            // Reverse components for "/usr/bin/bash": [4]bash [3]bin [3]usr
+            const char rev[] = "\x04" "bash" "\x03" "bin" "\x03" "usr";
+            const size_t rev_len = sizeof(rev) - 1;
+            std::memcpy(au.exe, rev, rev_len);
+            au.exe_len = static_cast<unsigned short>(rev_len);
+            au.exe_status = EVENT_PATH_OK;
+            assert(PostData::decode_exec_audit_exe(au) == "/usr/bin/bash");
+
+            // Non-OK statuses must yield empty string
+            au.exe_status = EVENT_PATH_UNSET;
+            assert(PostData::decode_exec_audit_exe(au).empty());
+            au.exe_status = EVENT_PATH_TRUNCATED;
+            assert(PostData::decode_exec_audit_exe(au).empty());
+
+            // Out-of-bounds exe_len must yield empty string
+            au.exe_status = EVENT_PATH_OK;
+            au.exe_len = EVENT_PATH_CAP + 1;
+            assert(PostData::decode_exec_audit_exe(au).empty());
+
+            // Malformed reverse component length must yield empty string
+            au.exe_len = 2;
+            au.exe[0] = 10;
+            au.exe[1] = 'a';
+            assert(PostData::decode_exec_audit_exe(au).empty());
+        }
+
+        // merge_truncated_cmdline (H2 argv overwrite protection + M2 truncation propagation)
+        {
+            const std::string bpf_raw("python3\0-c\0print(", 17);
+            const std::string proc_longer("python3\0-c\0print('hello')\0", 26);
+
+            // Prefix matches and proc is longer -> adopt proc, clear truncated
+            std::string out_cmd = PostData::format_cmdline_bytes(bpf_raw.data(), bpf_raw.size());
+            bool out_trunc = true;
+            PostData::merge_truncated_cmdline(bpf_raw, proc_longer, false, out_cmd, out_trunc);
+            assert(out_cmd == "python3 -c print('hello')");
+            assert(out_trunc == false);
+
+            // Prefix matches and proc itself was truncated -> adopt proc, keep truncated true
+            out_cmd = PostData::format_cmdline_bytes(bpf_raw.data(), bpf_raw.size());
+            out_trunc = true;
+            PostData::merge_truncated_cmdline(bpf_raw, proc_longer, true, out_cmd, out_trunc);
+            assert(out_cmd == "python3 -c print('hello')");
+            assert(out_trunc == true);
+
+            // Prefix mismatch (process overwrote argv in memory) -> keep BPF snapshot & truncated=true
+            const std::string proc_spoofed("CHANGED\0--fake-arg-longer-than-bpf-snapshot\0", 44);
+            out_cmd = PostData::format_cmdline_bytes(bpf_raw.data(), bpf_raw.size());
+            out_trunc = true;
+            PostData::merge_truncated_cmdline(bpf_raw, proc_spoofed, false, out_cmd, out_trunc);
+            assert(out_cmd == "python3 -c print(");
+            assert(out_trunc == true);
+
+            // Empty or shorter proc read -> keep BPF snapshot & truncated=true
+            out_cmd = PostData::format_cmdline_bytes(bpf_raw.data(), bpf_raw.size());
+            out_trunc = true;
+            PostData::merge_truncated_cmdline(bpf_raw, "", false, out_cmd, out_trunc);
+            assert(out_cmd == "python3 -c print(");
+            assert(out_trunc == true);
+
+            // No BPF snapshot -> adopt proc and propagate proc_truncated
+            out_cmd.clear();
+            out_trunc = false;
+            PostData::merge_truncated_cmdline("", proc_longer, true, out_cmd, out_trunc);
+            assert(out_cmd == "python3 -c print('hello')");
+            assert(out_trunc == true);
+        }
+
+        // convert_to_string & cache_event with AUDIT_UID_UNSET / AUDIT_SID_UNSET
+        {
+            PostData ap;
+            ap.cache_data = true;
+            ap.conf_list = {"/etc/hosts"};
+
+            struct event ev{};
+            ev.pid = 0; // avoid /proc lookup
+            ev.ppid = 1;
+            ev.uid = 1000;
+            ev.gid = 1000;
+            ev.loginuid = AUDIT_UID_UNSET;
+            ev.sessionid = AUDIT_SID_UNSET;
+            ev.flag = SYS_write;
+            strncpy(ev.cmd, "daemon", sizeof(ev.cmd) - 1);
+            event_set_raw_path(&ev, false, "/etc/hosts");
+
+            json j = json::parse(ap.convert_to_string(ev));
+            assert(j["loginuid"].get<long long>() == -1);
+            assert(j["loginuser"].get<std::string>().empty());
+            assert(j["sessionid"].get<long long>() == -1);
+            assert(j["tty"].get<std::string>().empty());
+            assert(j["exe"].get<std::string>().empty());
+            assert(j["cmdline"].get<std::string>().empty());
+            assert(j["cmdline_truncated"].get<bool>() == false);
+
+            ap.cache_event(&ev);
+            auto cached = ap.get_events_from_queue(10);
+            assert(cached.size() == 1);
+            assert(cached[0]["uid"].get<unsigned int>() == 1000);
+            assert(cached[0]["gid"].get<unsigned int>() == 1000);
+            assert(cached[0]["loginuid"].get<long long>() == -1);
+            assert(cached[0]["loginuser"].get<std::string>().empty());
+            assert(cached[0]["sessionid"].get<long long>() == -1);
+            assert(cached[0]["tty"].get<std::string>().empty());
+            assert(cached[0]["exe"].get<std::string>().empty());
+            assert(cached[0]["cmdline"].get<std::string>().empty());
+            assert(cached[0]["cmdline_truncated"].get<bool>() == false);
+        }
+
+        // H3 expose_cmdline_in_http & M2 cmdline_truncated in cache_event
+        {
+            PostData hp;
+            hp.cache_data = true;
+            hp.conf_list = {"/etc/hosts"};
+            assert(hp.expose_cmdline_in_http == false);
+
+            struct event ev{};
+            ev.pid = 0;
+            ev.ppid = 1;
+            ev.flag = SYS_write;
+            strncpy(ev.cmd, "curl", sizeof(ev.cmd) - 1);
+            event_set_raw_path(&ev, false, "/etc/hosts");
+
+            AuditContext secret_ctx;
+            secret_ctx.loginuid = 1000;
+            secret_ctx.loginuser = "alice";
+            secret_ctx.sessionid = 7;
+            secret_ctx.tty = "pts/1";
+            secret_ctx.exe = "/usr/bin/curl";
+            secret_ctx.cmdline = "curl -H Authorization:secret https://example.com";
+            secret_ctx.cmdline_truncated = true;
+
+            // Default expose_cmdline_in_http == false: cache_event hides cmdline
+            hp.cache_event(&ev, &secret_ctx);
+            auto hidden = hp.get_events_from_queue(10);
+            assert(hidden.size() == 1);
+            assert(hidden[0]["exe"].get<std::string>() == "/usr/bin/curl");
+            assert(hidden[0]["cmdline"].get<std::string>().empty());
+            assert(hidden[0]["cmdline_truncated"].get<bool>() == false);
+
+            // Opt-in expose_cmdline_in_http == true: cache_event exposes cmdline & truncated flag
+            hp.expose_cmdline_in_http = true;
+            hp.cache_event(&ev, &secret_ctx);
+            auto exposed = hp.get_events_from_queue(10);
+            assert(exposed.size() == 1);
+            assert(exposed[0]["exe"].get<std::string>() == "/usr/bin/curl");
+            assert(exposed[0]["cmdline"].get<std::string>() == secret_ctx.cmdline);
+            assert(exposed[0]["cmdline_truncated"].get<bool>() == true);
+
+            // Config load & reload for expose_cmdline_in_http
+            const std::string exp_cfg = postdata_tmp_path("gala_test_expose_cmdline.json");
+            json cfg = {
+                {"config_list", {"/etc/hosts"}},
+                {"skip_processes_list", json::array()},
+                {"host_id", "h1"},
+                {"domain_name", "d1"},
+                {"ragdoll_api", "http://127.0.0.1:8080/api"},
+                {"expose_cmdline_in_http", true}
+            };
+            {
+                std::ofstream ofs(exp_cfg);
+                ofs << cfg.dump(2);
+            }
+            PostData cfg_pd;
+            assert(cfg_pd.load_config(exp_cfg) == 0);
+            assert(cfg_pd.expose_cmdline_in_http == true);
+
+            // Reload toggling to false
+            cfg["expose_cmdline_in_http"] = false;
+            {
+                std::ofstream ofs(exp_cfg);
+                ofs << cfg.dump(2);
+            }
+            assert(cfg_pd.reload_config(exp_cfg) == 0);
+            assert(cfg_pd.expose_cmdline_in_http == false);
+
+            // Non-boolean value rejected on reload and load
+            cfg["expose_cmdline_in_http"] = "yes";
+            {
+                std::ofstream ofs(exp_cfg);
+                ofs << cfg.dump(2);
+            }
+            assert(cfg_pd.reload_config(exp_cfg) == -1);
+            assert(cfg_pd.load_config(exp_cfg) == -1);
+            unlink(exp_cfg.c_str());
+        }
+
+        // convert_to_string & cache_event with valid loginuid/sessionid/tty
+        // and /proc/<self> fallback (both matching and mismatched start_time)
+        {
+            PostData ap;
+            ap.cache_data = true;
+            ap.conf_list = {"/etc/hosts"};
+
+            unsigned int self_uid = static_cast<unsigned int>(getuid());
+            std::string expected_loginuser = ap.get_username_by_uid(self_uid);
+
+            // Read our own /proc/self/stat starttime so we can test generation
+            // validation on Linux (on macOS /proc does not exist, so skip only
+            // the /proc-dependent assertions when /proc/self/stat is absent).
+            unsigned long long self_start_ns = 0;
+            bool has_proc_self = false;
+            {
+                std::ifstream st("/proc/self/stat");
+                std::string line;
+                if (st.is_open() && std::getline(st, line)) {
+                    auto f = ap.split_stat_line(line);
+                    if (f.size() > 21) {
+                        unsigned long long ticks = std::stoull(f[21]);
+                        long hz_val = sysconf(_SC_CLK_TCK);
+                        unsigned long long hz = hz_val > 0 ? static_cast<unsigned long long>(hz_val) : 100ULL;
+                        self_start_ns = (ticks / hz) * 1000000000ULL +
+                                        (ticks % hz) * 1000000000ULL / hz;
+                        has_proc_self = true;
+                    }
+                }
+            }
+
+            struct event ev{};
+            ev.pid = static_cast<unsigned int>(getpid());
+            ev.ppid = static_cast<unsigned int>(getppid());
+            ev.start_time = self_start_ns;
+            ev.uid = 0;
+            ev.gid = 0;
+            ev.loginuid = self_uid;
+            ev.sessionid = 42;
+            strncpy(ev.tty, "pts0", sizeof(ev.tty) - 1);
+            ev.flag = SYS_write;
+            strncpy(ev.cmd, "test_postdata", sizeof(ev.cmd) - 1);
+            event_set_raw_path(&ev, false, "/etc/hosts");
+
+            json j = json::parse(ap.convert_to_string(ev));
+            assert(j["loginuid"].get<long long>() == static_cast<long long>(self_uid));
+            assert(j["loginuser"].get<std::string>() == expected_loginuser);
+            assert(j["sessionid"].get<long long>() == 42);
+            assert(j["tty"].get<std::string>() == "pts/0");
+            if (has_proc_self) {
+                assert(!j["exe"].get<std::string>().empty());
+                assert(!j["cmdline"].get<std::string>().empty());
+            }
+
+            ap.cache_event(&ev);
+            auto cached = ap.get_events_from_queue(10);
+            assert(cached.size() == 1);
+            assert(cached[0]["uid"].get<unsigned int>() == 0);
+            assert(cached[0]["gid"].get<unsigned int>() == 0);
+            assert(cached[0]["loginuid"].get<long long>() == static_cast<long long>(self_uid));
+            assert(cached[0]["loginuser"].get<std::string>() == expected_loginuser);
+            assert(cached[0]["sessionid"].get<long long>() == 42);
+            assert(cached[0]["tty"].get<std::string>() == "pts/0");
+            if (has_proc_self) {
+                assert(cached[0]["exe"].get<std::string>() == j["exe"].get<std::string>());
+                // Default expose_cmdline_in_http is false
+                assert(cached[0]["cmdline"].get<std::string>().empty());
+                assert(cached[0]["cmdline_truncated"].get<bool>() == false);
+            }
+
+            ap.expose_cmdline_in_http = true;
+            ap.cache_event(&ev);
+            auto cached_exposed = ap.get_events_from_queue(10);
+            assert(cached_exposed.size() == 1);
+            if (has_proc_self) {
+                assert(cached_exposed[0]["exe"].get<std::string>() == j["exe"].get<std::string>());
+                assert(cached_exposed[0]["cmdline"].get<std::string>() == j["cmdline"].get<std::string>());
+            }
+
+            // Mismatched start_time must reject /proc/<self> fallback so a
+            // recycled PID cannot inherit another process's exe/cmdline.
+            if (has_proc_self) {
+                struct event stale = ev;
+                stale.start_time = self_start_ns + 10000000000ULL;
+                AuditContext stale_ctx = ap.resolve_audit_context(stale);
+                assert(stale_ctx.exe.empty());
+                assert(stale_ctx.cmdline.empty());
+                assert(stale_ctx.loginuid == static_cast<long long>(self_uid));
+                assert(stale_ctx.sessionid == 42);
+                assert(stale_ctx.tty == "pts/0");
+            }
+        }
+
+        std::cout << "  PASS: Audit context helpers and enrichment unit tests" << std::endl;
+    }
+
     std::cout << "All PostData unit tests passed." << std::endl;
     return 0;
 }
